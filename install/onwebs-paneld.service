@@ -1,0 +1,15 @@
+[Unit]
+Description=OnWebs Panel root helper (narrow allowlisted operations, audited)
+Requires=onwebs-paneld.socket
+After=network.target mariadb.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/onwebs-panel/paneld.py
+Restart=on-failure
+RestartSec=2
+UMask=0027
+# No PrivateTmp/ProtectSystem: the helper mounts account volumes, which must be visible host-wide.
+
+[Install]
+WantedBy=multi-user.target

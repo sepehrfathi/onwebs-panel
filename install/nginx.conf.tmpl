@@ -1,0 +1,54 @@
+# OnWebs Panel (ویرا وب آریا) — owner panel @ADMIN@ and client panel @CLIENT@. Self-signed cert until certbot replaces it.
+server {
+    listen 443 ssl default_server;
+    listen [::]:443 ssl default_server;
+    ssl_reject_handshake on;   # unknown names / bare IP on 443: refuse
+}
+server {
+    listen 80;
+    listen [::]:80;
+    server_name @ADMIN@ @CLIENT@;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/letsencrypt; default_type text/plain; }
+    location / { return 301 https://$host$request_uri; }
+}
+map $host $onwebs_panel_role { @ADMIN@ admin; default client; }
+# panel login limiter: 20/min per IP; the server itself (local tests/monitoring) is exempt
+geo $onwebs_panel_local { default 0; 127.0.0.1 1; ::1 1; }
+map $onwebs_panel_local $onwebs_panel_key { 1 ""; default $binary_remote_addr; }
+limit_req_zone $onwebs_panel_key zone=onwebs_panel_login:10m rate=20r/m;
+server {
+    listen 443 ssl http2;
+    listen [::]:443 ssl http2;
+    server_name @ADMIN@ @CLIENT@;
+    ssl_certificate     /etc/ssl/certs/ssl-cert-snakeoil.pem;
+    ssl_certificate_key /etc/ssl/private/ssl-cert-snakeoil.key;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_session_cache shared:onwebs_panel_ssl:5m;
+    add_header Strict-Transport-Security "max-age=31536000" always;
+    access_log /var/log/nginx/onwebs-panel.access.log;
+    error_log  /var/log/nginx/onwebs-panel.error.log warn;
+    root /opt/onwebs-panel/public;
+    client_max_body_size 520m;
+    client_body_timeout 300s;
+    limit_conn onwebs_conn 40;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/letsencrypt; default_type text/plain; }
+    location ^~ /assets/ { expires 7d; add_header Cache-Control "public"; add_header X-Content-Type-Options nosniff; try_files $uri =404; }
+    location ^~ /brand/ { alias /var/lib/onwebs-panel-brand/; expires 1d; add_header X-Content-Type-Options nosniff; }
+    location ~ ^/login(/2fa)?$ {
+        limit_req zone=onwebs_panel_login burst=10 nodelay;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /opt/onwebs-panel/public/index.php;
+        fastcgi_param PANEL_ROLE $onwebs_panel_role;
+        fastcgi_pass unix:/run/php/php8.3-fpm-onwebs-panel.sock;
+    }
+    location / {
+        limit_req zone=onwebs_app burst=60 nodelay;
+        include fastcgi_params;
+        fastcgi_param SCRIPT_FILENAME /opt/onwebs-panel/public/index.php;
+        fastcgi_param PANEL_ROLE $onwebs_panel_role;
+        fastcgi_pass unix:/run/php/php8.3-fpm-onwebs-panel.sock;
+        fastcgi_read_timeout 3600s;
+        fastcgi_request_buffering on;
+        fastcgi_buffering off;
+    }
+}

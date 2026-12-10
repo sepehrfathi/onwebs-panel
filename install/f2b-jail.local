@@ -1,0 +1,10 @@
+# OnWebs Panel — ban IPs after repeated failed panel logins (both admin and client hosts)
+[onwebs-panel]
+enabled  = true
+backend  = auto
+port     = http,https
+filter   = onwebs-panel
+logpath  = /var/log/onwebs-panel/auth.log
+maxretry = 5
+findtime = 600
+bantime  = 3600

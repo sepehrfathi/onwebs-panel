@@ -1,0 +1,15 @@
+<form method="post" action="/accounts/new" class="card narrow">
+  <?= csrf_field() ?>
+  <h2>اکانت میزبانی ایزوله</h2>
+  <p class="muted small">کاربر لینوکسی جدا، دیسک جدا با سقف حجم، استخر PHP جدا، vhost در Apache و nginx. فضای آزاد سرور: <?= size_fa($health['disk_free']) ?></p>
+  <label>نام نمایشی (مثلاً نام مشتری)<input name="label" required maxlength="60"></label>
+  <label>دامنه‌ی اصلی<input name="domain" class="ltr" required placeholder="example.ir"></label>
+  <label>نام کاربری سرور<input name="user" class="ltr" required pattern="[a-z][a-z0-9]{2,15}" placeholder="example" maxlength="16"><small class="muted">۳ تا ۱۶ نویسه، حروف کوچک انگلیسی و عدد؛ پیشوند دیتابیس‌ها هم همین می‌شود.</small></label>
+  <div class="row">
+    <label>سقف دیسک (گیگابایت)<input name="quota_gb" type="number" min="1" max="200" value="5" required class="short"></label>
+    <label>نسخه‌ی PHP<select name="php" class="short"><option>8.3</option><option>7.4</option></select></label>
+  </div>
+  <label class="check"><input type="checkbox" name="make_login" value="1" checked> ساخت ورود پنل برای مشتری (رمز موقت یک بار نمایش داده می‌شود)</label>
+  <button class="btn primary" data-busy="در حال ساخت…">ساخت اکانت</button>
+  <p class="muted small">SSL بعد از اشاره‌ی DNS دامنه به این سرور، از صفحه‌ی اکانت صادر می‌شود.</p>
+</form>

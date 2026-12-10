@@ -1,0 +1,14 @@
+{
+ "admin_host": "admin.example.com",
+ "client_host": "panel.example.com",
+ "webmail_url": "https://webmail.example.com",
+ "other_account": "client1",
+ "other_label": "Client One",
+ "other_domain": "client1.example",
+ "other_docroot": "public_html",
+ "other_marker": "client1.example",
+ "other_db": "client1_app",
+ "other_mailbox": "info@client1.example",
+ "accounts": ["client1"],
+ "live_sites": ["client1.example"]
+}

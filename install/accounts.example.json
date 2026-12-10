@@ -1,0 +1,25 @@
+{
+ "accounts": {
+  "client1": {
+   "label": "Client One",
+   "volume": "/var/lib/volumes/client1.img",
+   "system": false,
+   "suspended": false,
+   "created": "2026-01-01 00:00:00",
+   "nginx": [
+    "site-client1"
+   ],
+   "db_prefix": "client1_",
+   "mail_domains": [
+    "client1.example"
+   ],
+   "domains": [
+    {
+     "name": "client1.example",
+     "type": "php",
+     "docroot": "public_html"
+    }
+   ]
+  }
+ }
+}

@@ -1,0 +1,70 @@
+<?php
+// OnWebs Panel — front controller. Owner panel on the "admin" vhost, client panel on the "client" vhost (nginx sets PANEL_ROLE).
+declare(strict_types=1);
+require __DIR__ . '/../src/core.php';
+require __DIR__ . '/../src/auth.php';
+require __DIR__ . '/../src/owner.php';
+require __DIR__ . '/../src/site.php';
+require __DIR__ . '/../src/mail.php';
+
+security_headers();
+start_session();
+check_csrf();
+
+$path = route_path();
+$m = $_SERVER['REQUEST_METHOD'];
+
+try {
+    // ----- public -----
+    if ($path === '/login') { $m === 'POST' ? do_login() : show_login(); }
+    if ($path === '/login/2fa') { $m === 'POST' ? do_login_2fa() : show_login_2fa(); }
+    if ($path === '/logout' && $m === 'POST') do_logout();
+    if ($path === '/healthz') { header('Content-Type: text/plain'); exit('ok'); }
+    if ($path === '/brand.css') {
+        $c = brand()['color'];
+        [$r, $g, $b] = sscanf($c, '#%02x%02x%02x');
+        $mix = fn(float $f, int $to) => sprintf('#%02x%02x%02x', (int)($r + ($to - $r) * $f), (int)($g + ($to - $g) * $f), (int)($b + ($to - $b) * $f));
+        header('Content-Type: text/css; charset=utf-8');
+        header('Cache-Control: public, max-age=86400');
+        exit(':root{--brand:' . $c . ';--brand-d:' . $mix(.3, 0) . ';--brand-l:' . $mix(.9, 255) . '}');
+    }
+
+    $me = require_login();
+
+    // ----- shared: own security -----
+    if ($path === '/security') show_security();
+    if ($path === '/security/password' && $m === 'POST') do_change_password();
+    if ($path === '/security/2fa' && $m === 'POST') do_2fa();
+
+    if (role() === 'admin') {
+        if ($path === '/') owner_dashboard();
+        if ($path === '/accounts/new') { $m === 'POST' ? owner_create_account() : owner_new_account(); }
+        if ($path === '/users') { $m === 'POST' ? owner_users_post() : owner_users(); }
+        if ($path === '/backups') owner_backups();
+        if ($path === '/security-center') { $m === 'POST' ? owner_security_post() : owner_security(); }
+        if ($path === '/settings') { $m === 'POST' ? owner_settings_post() : owner_settings(); }
+        if ($path === '/svc' && $m === 'POST') owner_svc_post();
+        if (preg_match('#^/account/([a-z][a-z0-9]{2,15})(/.*)?$#', $path, $mm)) {
+            $acct = $mm[1];
+            $sub = $mm[2] ?? '/';
+            account_info($acct); // 404s via HelperError if unknown
+            if ($sub === '/' && $m === 'GET') owner_account($acct);
+            if ($sub === '/manage' && $m === 'POST') owner_account_post($acct);
+            site_route($acct, '/account/' . $acct, $sub, true);
+        }
+    } else {
+        $acct = (string)$me['account'];
+        site_route($acct, '', $path, false);
+    }
+    http_response_code(404);
+    render('error', ['title' => 'پیدا نشد', 'msg' => 'این صفحه وجود ندارد.']);
+} catch (HelperError $e) {
+    if ($m === 'POST') {
+        flash('error', $e->getMessage());
+        $back = $_SERVER['HTTP_REFERER'] ?? '/';
+        $host = parse_url($back, PHP_URL_HOST);
+        redirect($host === ($_SERVER['HTTP_HOST'] ?? '') ? (string)parse_url($back, PHP_URL_PATH) . (($qq = parse_url($back, PHP_URL_QUERY)) ? '?' . $qq : '') : '/');
+    }
+    http_response_code(500);
+    render('error', ['title' => 'خطا', 'msg' => $e->getMessage()]);
+}

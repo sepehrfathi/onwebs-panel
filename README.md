@@ -1,0 +1,65 @@
+# OnWebs Panel — پنل میزبانی آنوبز
+
+A small, security-first hosting control panel (cPanel-style) for a single Ubuntu server, in Persian (RTL).
+Owner panel on one hostname, client panel on another; every privileged action goes through a narrow, audited root helper.
+
+پنل میزبانی سبک و امن برای یک سرور اوبونتو، فارسی و راست‌به‌چپ. پنل مدیر و پنل مشتری روی دو آدرس جدا؛ هر کار نیازمند دسترسی root فقط از راه یک سرویس کمکی محدود و ثبت‌شده انجام می‌شود.
+
+| ورود مدیر | ورود مشتری |
+|---|---|
+| ![](docs/screenshots/01-login-admin.png) | ![](docs/screenshots/02-login-client.png) |
+
+## امکانات / Features
+
+**پنل مدیر (Owner):** فهرست اکانت‌ها با مصرف دیسک و سلامت سرویس‌ها؛ ساخت اکانت ایزوله (کاربر لینوکس جدا، دیسک با سقف، pool جدای PHP)، افزایش فضا، انتخاب نسخه‌ی PHP برای هر دامنه، صدور SSL با certbot، دامنه‌ی جانبی، تعلیق/رفع تعلیق، حذف غیرمخرب، کاربران پنل، بکاپ‌ها، مرکز امنیت (fail2ban، لاگ ورود، لاگ عملیات)، تنظیم برند و لوگو.
+
+**پنل مشتری (Client):** فقط سایت خودش — مدیر فایل (آپلود، ویرایش، فشرده‌سازی، دسترسی‌ها)، دیتابیس و کاربر دیتابیس (ساخت، رمز، خروجی و ورودی SQL)، ایمیل (از راه API سرور ایمیل)، کرون با کاربر خود سایت، لاگ‌ها، دانلود بکاپ، وضعیت SSL و PHP.
+
+**Owner:** accounts with disk usage, service health, isolated accounts (own Linux user, quota'd loop volume, own PHP-FPM pool), resize, per-domain PHP version, certbot SSL, addon domains, suspend, non-destructive delete, panel users, backups, security center, branding.
+**Client:** file manager jailed to the home, databases/users with import/export, email (via the mail API), cron as the site user, logs, backup download.
+
+## امنیت / Security model
+- The PHP app runs as its own unprivileged user in its own PHP-FPM pool (`open_basedir`, `exec`-family disabled, no URL fopen). It never runs as root.
+- Privileged work goes to `helper/paneld.py` over a Unix socket (systemd socket activation, `SO_PEERCRED` check). Strict allowlist of operations, regex validation of every argument, a global lock, audit log with secrets redacted, and every config file is copied to `/root/rollback/panel/<time>/` before it is changed.
+- File and cron operations run in a child process that drops to the site user's uid/gid; paths are confined with `realpath`, symlinks are not followed for delete/rename.
+- Argon2id passwords, TOTP 2FA (mandatory for owners, replay-protected), CSRF token + Origin check, `__Host-` cookies (Secure, HttpOnly, SameSite=Strict), strict CSP with no inline code, no external CDN or fonts, rate limits in the app plus nginx, and a fail2ban jail on panel logins.
+
+## نیازمندی‌ها / Requirements
+- Ubuntu 24.04, root access
+- nginx in front; Apache 2 on `127.0.0.1:8080` for PHP sites (PHP-FPM per account); `php8.3-fpm` (+ optional `php7.4-fpm`) with `php8.3-sqlite3`
+- MariaDB, certbot, fail2ban, `qrencode`, rsync, Python 3 (stdlib only)
+- Account disks are ext4 loop images under `/var/lib/volumes` (created by the panel)
+- Optional: a nightly backup job writing to `/var/backups/onwebs/<date>/` (shown in the Backups pages)
+- Optional: the OnWebs Mail API for the Email tab (see the `onwebs-mail` repository); without it the tab is hidden behind a notice
+
+## نصب / Install
+```bash
+git clone https://github.com/sepehrfathi/onwebs-panel.git
+cd onwebs-panel
+sudo ADMIN_HOST=admin.example.com CLIENT_HOST=panel.example.com ADMIN_EMAIL=you@example.com \
+     WEBMAIL_URL=https://webmail.example.com ./install/install.sh
+```
+The installer is idempotent (re-run it to upgrade). It creates the `onwebs-panel` user, the PHP-FPM pool, the socket-activated root helper, nginx vhosts for both hostnames (self-signed certificate until DNS points to the server), the fail2ban jail, and the first owner. The owner's temporary password is written to `/root/.secrets/onwebs-panel-owner.txt` (mode 600) and is never printed.
+
+After DNS points at the server:
+```bash
+sudo certbot --nginx -d admin.example.com -d panel.example.com
+```
+
+First login: open `https://ADMIN_HOST`, sign in as `admin` with the temporary password, choose a new password, then scan the QR code with an authenticator app (2FA is mandatory for owners).
+
+Root CLI: `sudo onwebs-panelctl <op> '<json args>'` calls the helper directly; `sudo -u onwebs-panel php /opt/onwebs-panel/bin/cli.php reset-2fa <user>` resets a lost 2FA.
+
+## پیکربندی / Configuration
+- `/etc/onwebs-panel/panel.json` — hostnames, admin email, `webmail_url`
+- `/etc/onwebs-panel/accounts.json` (600) — account registry. Accounts created in the panel are added automatically. To bring existing sites under the panel, add them by hand; see `install/accounts.example.json`.
+- Email tab: put the mail API token at `/etc/onwebs-mail/api/onwebs-panel.token` (root:onwebs-panel 0640). Each client call is scoped to that account's `mail_domains`.
+
+## تست / Tests
+`tests/e2e.py` is a full end-to-end test (about 100 checks: login, 2FA, CSRF, account lifecycle, isolation and escape attempts, files, databases, cron, email, rate limits). It creates a throwaway account and cleans up after itself. Run it as root on the server after copying `tests/e2e.local.example.json` to `tests/e2e.local.json` and filling in an existing account to test isolation against:
+```bash
+sudo python3 -I tests/e2e.py
+```
+
+## License
+MIT — see `LICENSE`. Made by Vira Web Aria (OnWebs), https://onwebs.ir
