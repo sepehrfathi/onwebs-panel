@@ -45,7 +45,9 @@ $fm = $base . '/files'; ?>
       <span class="row inline"><input name="name" placeholder="نام جدید / نام zip" class="ltr short"><button name="do" value="rename" class="btn small">تغییر نام</button><button name="do" value="compress" class="btn small">فشرده (zip)</button></span>
       <span class="row inline"><input name="target" placeholder="پوشه‌ی مقصد مثل public_html/img" class="ltr short"><button name="do" value="move" class="btn small">انتقال</button><button name="do" value="copy" class="btn small">کپی</button></span>
       <span class="row inline"><input name="mode" placeholder="644" maxlength="3" class="ltr tiny"><button name="do" value="chmod" class="btn small">دسترسی</button></span>
-      <button name="do" value="delete" class="btn small danger" data-confirm="موارد انتخاب‌شده برای همیشه حذف شوند؟">حذف</button>
+      <span class="row inline"><button name="do" value="delete" class="btn small danger" data-confirm="موارد انتخاب‌شده به سطل زباله بروند؟">حذف (به سطل زباله)</button>
+        <label class="check small"><input type="checkbox" name="skip_trash" value="1"> بدون سطل زباله، دائمی</label></span>
+      <a class="btn small" href="<?= h($base) ?>/trash">سطل زباله</a>
     </div>
   </form>
 </div>

@@ -9,6 +9,13 @@ function site_route(string $acct, string $base, string $sub, bool $isOwner): voi
     if (!$isOwner && $sub === '/' && $m === 'GET') site_home($ctx);
     if (!$isOwner && $sub === '/manage' && $m === 'POST') {
         $do = post('do');
+        if ($do === 'domain_add' && !empty(account_info($acct)['plan_info'])) {   // clients on a plan may add domains up to its limit
+            $d = mb_strtolower(preg_replace('#^(https?://)?(www\.)?#', '', post('domain')));
+            helper('domain.add', ['user' => $acct, 'domain' => $d, 'docroot' => post('docroot') !== '' ? post('docroot') : $d, 'php' => post('php', '8.3')]);
+            activity('افزودن دامنه ' . $d, $acct);
+            flash('ok', 'دامنه‌ی ' . $d . ' اضافه شد.');
+            redirect('/urls');
+        }
         if (!in_array($do, ['php', 'ssl'], true)) redirect('/');
         site_common_post($acct, $do);
         redirect('/');
@@ -21,6 +28,14 @@ function site_route(string $acct, string $base, string $sub, bool $isOwner): voi
         case '/cron': $m === 'POST' ? cron_post($ctx) : cron_page($ctx);
         case '/logs': logs_page($ctx);
         case '/backups': $m === 'POST' ? backups_post($ctx) : backups_page($ctx);
+        case '/urls': $m === 'POST' ? urls_post($ctx) : urls_page($ctx);
+        case '/trash': $m === 'POST' ? trash_post($ctx) : trash_page($ctx);
+        case '/usage': usage_page($ctx);
+        case '/apps': $m === 'POST' ? apps_post($ctx) : apps_page($ctx);
+        case '/cache': $m === 'POST' ? cache_post($ctx) : cache_page($ctx);
+        case '/terminal':
+            if (!plan_allows(account_info($acct), 'terminal')) throw new HelperError('ترمینال در پکیج این اکانت فعال نیست.');
+            $m === 'POST' ? terminal_post($ctx) : terminal_page($ctx);
     }
 }
 
@@ -81,7 +96,11 @@ function files_post(array $ctx): never {
             break;
         case 'delete':
             if (!$sel) throw new HelperError('چیزی انتخاب نشده.');
-            helper('fs.delete', ['user' => $u, 'paths' => $sel]);
+            $skip = post('skip_trash') === '1';
+            helper('fs.delete', ['user' => $u, 'paths' => $sel, 'skip_trash' => $skip]);
+            activity(($skip ? 'حذف دائمی' : 'انتقال به سطل زباله') . ': ' . implode(', ', $sel), $u);
+            flash('ok', $skip ? 'برای همیشه حذف شد.' : 'به سطل زباله رفت؛ از تب «سطل زباله» برمی‌گردد.');
+            redirect($back);
             break;
         case 'chmod':
             if (!$sel) throw new HelperError('چیزی انتخاب نشده.');

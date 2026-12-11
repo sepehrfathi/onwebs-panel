@@ -5,6 +5,9 @@
   <label>نام نمایشی (مثلاً نام مشتری)<input name="label" required maxlength="60"></label>
   <label>دامنه‌ی اصلی<input name="domain" class="ltr" required placeholder="example.ir"></label>
   <label>نام کاربری سرور<input name="user" class="ltr" required pattern="[a-z][a-z0-9]{2,15}" placeholder="example" maxlength="16"><small class="muted">۳ تا ۱۶ نویسه، حروف کوچک انگلیسی و عدد؛ پیشوند دیتابیس‌ها هم همین می‌شود.</small></label>
+  <label>پکیج<select name="plan" data-plan><option value="">بدون پکیج (سقف دیسک دستی، بدون محدودیت دیگر)</option>
+    <?php foreach ($plans as $p): ?><option value="<?= h($p['slug']) ?>"><?= h($p['name']) ?> — <?= fa($p['disk_gb']) ?> گیگ، رم <?= fa($p['ram_mb']) ?> مگ</option><?php endforeach; ?></select>
+    <small class="muted"><a href="/plans">تعریف پکیج‌ها</a> · با انتخاب پکیج، سقف دیسک از پکیج می‌آید.</small></label>
   <div class="row">
     <label>سقف دیسک (گیگابایت)<input name="quota_gb" type="number" min="1" max="200" value="5" required class="short"></label>
     <label>نسخه‌ی PHP<select name="php" class="short"><option>8.3</option><option>7.4</option></select></label>

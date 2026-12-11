@@ -22,3 +22,7 @@ document.addEventListener('change', function (e) {
   var s = e.target.closest('[data-show]');
   if (s) document.getElementById(s.getAttribute('data-show')).hidden = s.value !== 'client';
 });
+document.addEventListener('change', function (e) {
+  var s = e.target.closest('[data-autosubmit]');
+  if (s && s.form) s.form.submit();
+});

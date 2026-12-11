@@ -2,7 +2,7 @@
 // OnWebs Panel — core: config, storage, sessions, CSRF, auth, TOTP, root-helper client, formatting.
 declare(strict_types=1);
 
-const PANEL_VERSION = '1.0.0';
+const PANEL_VERSION = '1.1.0';
 const PANEL_STATE = '/var/lib/onwebs-panel';
 const PANEL_DB = PANEL_STATE . '/panel.db';
 const PANEL_XFER = PANEL_STATE . '/xfer';
@@ -282,7 +282,29 @@ function tr_error(string $e): string {
         'archive contains unsafe paths' => 'فایل فشرده مسیرهای ناامن دارد و باز نشد.',
         'unsupported archive (zip, tar, tar.gz)' => 'فقط zip، tar و tar.gz پشتیبانی می‌شود.',
     ];
+    $map += [
+        'plan in use' => 'این پکیج روی اکانت‌هایی فعال است؛ اول پکیج آن‌ها را عوض کنید.',
+        'unknown plan' => 'پکیج پیدا نشد.',
+        'not a Node app' => 'این دامنه اپ Node نیست.',
+        'package.json not found in the app folder' => 'فایل package.json در پوشه‌ی اپ نیست.',
+        'plan does not include terminal' => 'ترمینال در پکیج این اکانت نیست.',
+        'plan does not include Node apps' => 'اپ Node در پکیج این اکانت نیست.',
+        'just cleared, try again in a minute' => 'همین الان تازه شد؛ یک دقیقه‌ی دیگر دوباره امتحان کنید.',
+        'already in trash' => 'این مورد در سطل زباله است.',
+        'not a cache folder' => 'این پوشه، پوشه‌ی کش نیست.',
+        'app set up by hand: change it on the server' => 'این اپ دستی روی سرور ساخته شده؛ تغییرش از روی سرور انجام می‌شود.',
+        'this app has no editable env file' => 'این اپ فایل env قابل ویرایش ندارد.',
+        'invalid entry' => 'فایل شروع نامعتبر است (مثل app.js یا npm start).',
+        'no free port' => 'پورت خالی پیدا نشد.',
+        'cannot delete home' => 'پوشه‌ی اصلی اکانت حذف نمی‌شود.',
+        'invalid docroot' => 'نام پوشه نامعتبر است.',
+        'invalid range' => 'بازه نامعتبر است.',
+    ];
     if (isset($map[$e])) return $map[$e];
+    if (str_starts_with($e, 'plan limit reached: ')) {
+        $k = substr($e, 20);
+        return 'به سقف پکیج رسیده‌اید: ' . (['domains' => 'تعداد دامنه', 'dbs' => 'تعداد دیتابیس', 'apps' => 'تعداد اپ Node'][$k] ?? $k) . '. برای بیشتر، پکیج را ارتقا دهید.';
+    }
     if (str_starts_with($e, 'name must start with ') || str_starts_with($e, 'user must start with ')) return 'نام باید با ' . substr($e, strrpos($e, ' ') + 1) . ' شروع شود.';
     return 'خطا: ' . $e;
 }

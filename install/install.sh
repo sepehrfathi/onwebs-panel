@@ -100,5 +100,55 @@ install -m 644 "$SRC/install/f2b-filter.conf" /etc/fail2ban/filter.d/onwebs-pane
 install -m 644 "$SRC/install/f2b-jail.local" /etc/fail2ban/jail.d/onwebs-panel.local
 fail2ban-client -t >/dev/null && systemctl reload fail2ban
 
+# 9. v1.1: usage collector, traffic log, Node app helper, web terminal
+install -m 644 "$SRC/install/listen-port.cjs" /usr/local/lib/onwebs-panel/listen-port.cjs
+bk /usr/local/lib/onwebs-panel/onwebs-termd.py
+install -m 700 -o root -g root "$SRC/helper/onwebs-termd.py" /usr/local/lib/onwebs-panel/onwebs-termd.py
+python3 -I -m py_compile /usr/local/lib/onwebs-panel/onwebs-termd.py
+install -d -m 700 /var/lib/onwebs-panel-metrics /etc/onwebs-panel/apps /var/log/onwebs-panel/term
+command -v setpriv >/dev/null || { echo "setpriv (util-linux) missing" >&2; exit 1; }
+bk /etc/systemd/system/onwebs-termd.service /etc/systemd/system/onwebs-panel-metrics.service /etc/systemd/system/onwebs-panel-metrics.timer
+install -m 644 "$SRC/install/onwebs-termd.service" "$SRC/install/onwebs-panel-metrics.service" "$SRC/install/onwebs-panel-metrics.timer" /etc/systemd/system/
+systemctl daemon-reload
+systemctl enable --now onwebs-panel-metrics.timer >/dev/null
+systemctl enable onwebs-termd.service >/dev/null; systemctl restart onwebs-termd.service
+# nginx: per-site traffic log (log_format in conf.d, an include in every site vhost that has its own access_log)
+bk /etc/nginx/conf.d/onwebs-traffic.conf /etc/nginx/snippets/onwebs-traffic.conf
+install -m 644 "$SRC/install/nginx-traffic-format.conf" /etc/nginx/conf.d/onwebs-traffic.conf
+install -m 644 "$SRC/install/nginx-traffic-snippet.conf" /etc/nginx/snippets/onwebs-traffic.conf
+for f in /etc/nginx/sites-enabled/*; do bk "$(readlink -f "$f")"; done
+python3 -I - "$ADMIN_HOST" <<'PY'
+import os, re, sys
+skip = {'onwebs-panel', 'onwebs-mail-api', '000-catchall', 'onwebs-autoconfig'}
+for f in sorted(os.listdir('/etc/nginx/sites-enabled')):
+    if f in skip:
+        continue
+    p = os.path.realpath(os.path.join('/etc/nginx/sites-enabled', f))
+    t = open(p).read()
+    t2 = re.sub(r'^(\s*)(access_log\s+/var/log/nginx/[^;\s]+\.log;)[ \t]*\n(?!\s*include snippets/onwebs-traffic\.conf;)',
+                r'\1\2\n\1include snippets/onwebs-traffic.conf;\n', t, flags=re.M)
+    if t2 != t:
+        open(p, 'w').write(t2)
+        print('traffic log: ' + f)
+# panel vhost (may be certbot-managed): websocket route for the web terminal
+p = '/etc/nginx/sites-available/onwebs-panel'
+t = open(p).read()
+if '/term/ws' not in t:
+    loc = ('    location = /term/ws {\n        proxy_pass http://unix:/run/onwebs-panel/term.sock;\n        proxy_http_version 1.1;\n'
+           '        proxy_set_header Upgrade $http_upgrade;\n        proxy_set_header Connection "upgrade";\n        proxy_set_header Host $host;\n'
+           '        proxy_set_header X-Real-IP $remote_addr;\n        proxy_set_header Origin $http_origin;\n'
+           '        proxy_read_timeout 3600s;\n        proxy_send_timeout 3600s;\n    }\n')
+    t = t.replace('    location ~ ^/login(/2fa)?$ {', loc + '    location ~ ^/login(/2fa)?$ {', 1)
+    open(p, 'w').write(t)
+    print('panel: /term/ws added')
+PY
+if ! nginx -t 2>/tmp/onwebs-panel-nginx.err; then
+  cat /tmp/onwebs-panel-nginx.err >&2
+  for f in /etc/nginx/sites-enabled/*; do r=$(readlink -f "$f"); [ -f "$RB$r" ] && cp -a "$RB$r" "$r"; done
+  rm -f /etc/nginx/conf.d/onwebs-traffic.conf; nginx -t && systemctl reload nginx
+  echo "nginx config test failed (v1.1 step) — reverted" >&2; exit 1
+fi
+systemctl reload nginx
+
 log "installed/updated: /opt/onwebs-panel, helper /usr/local/lib/onwebs-panel/paneld.py (onwebs-paneld.socket), pool onwebs-panel, nginx $ADMIN_HOST + $CLIENT_HOST, fail2ban jail onwebs-panel; backups of replaced files in $RB"
 echo "done. owner credentials: $SEC"

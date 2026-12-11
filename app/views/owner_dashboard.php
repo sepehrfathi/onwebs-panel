@@ -9,6 +9,19 @@
   <div class="stat"><div class="stat-label">روشن از</div><div class="stat-value"><?= fa(intdiv($health['uptime'], 86400)) ?> روز</div><div class="muted small ltr"><?= h($health['hostname'] . ' · ' . $health['kernel']) ?></div></div>
 </div>
 
+<?php if ($spark): $s = $spark['sys']; $td = $spark['today']; $down = array_filter($health['units'], fn($x) => $x['state'] !== 'active'); ?>
+<?php if ($down): ?><div class="alert error">سرویس‌های از کار افتاده: <span class="ltr"><?= h(implode('، ', array_column($down, 'unit'))) ?></span></div><?php endif; ?>
+<?php if (pct($diskUsed, $health['disk_total']) > 85): ?><div class="alert error">دیسک سرور بیش از ۸۵٪ پر است.</div><?php endif; ?>
+<div class="card">
+  <div class="row between"><h2>۲۴ ساعت اخیر</h2><a class="btn small" href="/reports">گزارش کامل و پیش‌بینی ←</a></div>
+  <div class="stats">
+    <div class="stat"><div class="stat-label">CPU</div><?= spark_svg(array_column($s, 1), 1, 100) ?></div>
+    <div class="stat"><div class="stat-label">رم</div><?= spark_svg(array_column($s, 2), 3, (float)$health['mem_total']) ?></div>
+    <div class="stat"><div class="stat-label">ترافیک خروجی</div><?= spark_svg(array_column($s, 5), 2) ?></div>
+    <div class="stat"><div class="stat-label">بازدید امروز</div><div class="stat-value"><?= fa(number_format((int)($td[0] ?? 0))) ?> <span class="muted small"><?= fa(number_format((int)($td[1] ?? 0))) ?> نفر</span></div><?= spark_svg(array_column($spark['web'], 1), 1) ?></div>
+  </div>
+</div>
+<?php endif; ?>
 <div class="card">
   <div class="row between"><h2>اکانت‌ها و سایت‌ها</h2><a class="btn primary" href="/accounts/new">+ اکانت جدید</a></div>
   <div class="table-wrap"><table>

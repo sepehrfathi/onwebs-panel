@@ -126,6 +126,16 @@ def mail_cleanup():
 
 def cleanup():
     mail_cleanup()
+    if os.path.isdir('/var/log/onwebs-panel/term'):
+        for f in os.listdir('/var/log/onwebs-panel/term'):
+            if TA in f:
+                os.unlink(os.path.join('/var/log/onwebs-panel/term', f))
+    subprocess.run(['sqlite3', '/var/lib/onwebs-panel-metrics/metrics.db', "DELETE FROM day WHERE host LIKE '%%%s'; DELETE FROM web WHERE host LIKE '%%%s'; "
+                    "DELETE FROM top WHERE host LIKE '%%%s'; DELETE FROM vis WHERE host LIKE '%%%s'; DELETE FROM acct WHERE name='%s';" % (TD, TD, TD, TD, TA)], capture_output=True)
+    pl = helper('plan.list').get('data') or {}
+    if 'ze2e' in pl:
+        helper('acct.set_plan', {'user': TA, 'plan': ''}) if helper('acct.get', {'user': TA}).get('ok') else None
+        helper('plan.delete', {'slug': 'ze2e'})
     subprocess.run(['runuser', '-u', 'onwebs-panel', '--', 'sqlite3', '/var/lib/onwebs-panel/panel.db',
                     "DELETE FROM users WHERE username IN ('%s','%s'); DELETE FROM attempts;" % (TU, TA)], capture_output=True)
     if helper('acct.get', {'user': TA}).get('ok'):
@@ -135,6 +145,222 @@ def cleanup():
         for f in os.listdir('/var/lib/volumes/deleted'):
             if f.startswith(TA):
                 os.unlink(os.path.join('/var/lib/volumes/deleted', f))
+
+
+def alerts(body):
+    return re.findall(r'class="alert[^"]*">([^<]+)', body)
+
+
+def ws_open(host, origin, ticket=None):
+    """Minimal WebSocket client against the local nginx (TLS on 127.0.0.1:443)."""
+    ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+    s = ctx.wrap_socket(socket.create_connection(('127.0.0.1', 443), 15), server_hostname=host)
+    key = base64.b64encode(os.urandom(16)).decode()
+    s.sendall(('GET /term/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\n'
+               'Sec-WebSocket-Version: 13\r\nOrigin: %s\r\n\r\n' % (host, key, origin)).encode())
+    head = b''
+    while b'\r\n\r\n' not in head:
+        b = s.recv(4096)
+        if not b:
+            break
+        head += b
+    status = head.split(b' ', 2)[1] if head else b''
+    return s, status.decode(), head.split(b'\r\n\r\n', 1)[1] if b'\r\n\r\n' in head else b''
+
+
+def ws_send(s, data, op=2):
+    if isinstance(data, str):
+        data = data.encode()
+    mask = os.urandom(4)
+    n = len(data)
+    h = bytes([0x80 | op]) + (bytes([0x80 | n]) if n < 126 else bytes([0x80 | 126]) + struct.pack('!H', n))
+    s.sendall(h + mask + bytes(b ^ mask[i % 4] for i, b in enumerate(data)))
+
+
+def ws_read_until(s, buf, needle, timeout=15):
+    """Collect payload bytes from server frames until needle appears (frames are unmasked)."""
+    out = b''
+    end = time.time() + timeout
+    s.settimeout(2)
+    while time.time() < end and needle not in out:
+        try:
+            b = s.recv(65536)
+        except socket.timeout:
+            continue
+        if not b:
+            break
+        buf += b
+        while len(buf) >= 2:
+            ln = buf[1] & 0x7f; off = 2
+            if ln == 126:
+                if len(buf) < 4: break
+                ln = struct.unpack('!H', buf[2:4])[0]; off = 4
+            elif ln == 127:
+                if len(buf) < 10: break
+                ln = struct.unpack('!Q', buf[2:10])[0]; off = 10
+            if len(buf) < off + ln:
+                break
+            out += buf[off:off + ln]
+            buf = buf[off + ln:]
+    return out
+
+
+def v11(a, c, secret):
+    """v1.1: trash, URL manager, reports/usage, plans + limits, Node apps, caches, terminal."""
+    print('== trash (two-step delete)')
+    st, body = c.get('/trash')
+    ids = re.findall(r'name="ids\[\]" value="([0-9a-f-]+)"', body)
+    check('trash lists deleted items', len(ids) >= 2 and 'public_html/e2e.zip' in body, ids)
+    st, body = c.post('/trash', {'do': 'restore', 'ids[]': ids})
+    check('restore from trash', 'برگردانده شد' in body and site_ok(TD) == '200', alerts(body))
+    lst = helper('fs.list', {'user': TA, 'path': 'public_html'})['data']['entries']
+    check('restored files back in place', {'e2e', 'e2e.zip'} <= {e['name'] for e in lst})
+    check('.trash hidden from file manager', '.trash' not in {e['name'] for e in helper('fs.list', {'user': TA, 'path': ''})['data']['entries']})
+    c.post('/files', {'dir': 'public_html', 'do': 'delete', 'sel[]': ['e2e.zip']})
+    st, body = c.get('/trash')
+    ids = re.findall(r'name="ids\[\]" value="([0-9a-f-]+)"', body)
+    st, body = c.post('/trash', {'do': 'purge', 'ids[]': ids})
+    check('purge from trash', 'برای همیشه' in body and not helper('trash.list', {'user': TA})['data']['files'])
+    st, body = c.post('/files', {'dir': 'public_html', 'do': 'delete', 'sel[]': ['e2e'], 'skip_trash': '1'})
+    check('delete without trash', 'برای همیشه' in body and not helper('trash.list', {'user': TA})['data']['files'])
+
+    print('== URL manager')
+    st, body = c.get('/urls')
+    check('client URL manager: own domains only', TD in body and 'addon-' + TD in body and OD not in body)
+    st, body = a.get('/urls')
+    check('owner URL manager: all accounts', TD in body and OD in body and 'URL Manager' in body)
+    st, body = c.post('/urls', {'do': 'trash', 'domain': 'addon-' + TD})
+    time.sleep(1)
+    check('domain to trash: site off', 'سطل زباله' in body and site_ok('addon-' + TD) != '200', (alerts(body), site_ok('addon-' + TD)))
+    st, body = c.get('/trash')
+    check('trashed domain listed', 'addon-' + TD in body)
+    st, body = c.post('/trash', {'do': 'domain_restore', 'domain': 'addon-' + TD})
+    time.sleep(1)
+    check('domain restored', 'دوباره فعال' in body and site_ok('addon-' + TD) == '200', (alerts(body), site_ok('addon-' + TD)))
+    c.post('/urls', {'do': 'trash', 'domain': 'addon-' + TD})
+    st, body = c.post('/trash', {'do': 'domain_purge', 'domain': 'addon-' + TD, 'confirm': 'wrong'})
+    check('domain purge needs confirmation', 'درست تایپ نکردید' in body)
+    st, body = c.post('/trash', {'do': 'domain_purge', 'domain': 'addon-' + TD, 'confirm': 'addon-' + TD})
+    t = helper('trash.list', {'user': TA})['data']
+    check('domain purged, folder kept in file trash', 'برای همیشه حذف شد' in body and not t['domains'] and any(x['orig'] == 'addon-' + TD for x in t['files']), (alerts(body), t))
+    check('domain gone from nginx', ('addon-' + TD) not in open('/etc/nginx/sites-available/site-' + TA).read())
+
+    print('== reports & usage')
+    for i in range(3):
+        subprocess.run(['curl', '-s', '-o', '/dev/null', '-A', 'Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0 Safari/537.36', '-e', 'https://www.google.com/',
+                        '--resolve', TD + ':80:127.0.0.1', 'http://%s/?p=%d' % (TD, i)])
+    pv = 0
+    for _ in range(30):   # the collector runs every minute
+        m = helper('metrics.acct', {'user': TA, 'range': '24h'})['data']
+        pv = sum(r[1] for r in m['days'])
+        if pv:
+            break
+        time.sleep(5)
+    check('visits counted per domain', pv >= 3 and any(r[0] == 'google.com' for r in m['tops']['r']), (pv, m['tops']))
+    st, body = a.get('/reports')
+    check('owner reports page', st == 200 and 'آیا سرور کافی است' in body and '<svg class="chart"' in body, alerts(body))
+    st, body = a.get('/reports?range=30d')
+    check('reports 30d', st == 200 and 'پردازنده' in body)
+    st, body = c.get('/usage')
+    check('client usage page', st == 200 and 'بازدید روزانه' in body and TD in body)
+    st, body = c.get('/usage?host=' + OD)
+    check('client cannot see other account usage', st != 200 or OD not in body.split('<select', 1)[0])
+    st, body = a.get('/')
+    check('dashboard sparklines', 'class="spark"' in body or 'گزارش کامل' in body)
+
+    print('== plans & limits')
+    n_db = len(helper('db.list', {'user': TA})['data']['databases'])
+    st, body = a.post('/plans', {'do': 'save', 'slug': 'ze2e', 'name': 'پکیج تست', 'price': '', 'disk_gb': '2', 'ram_mb': '512', 'cpu_pct': '50',
+                                 'domains': '3', 'dbs': str(n_db + 1), 'mailboxes': '5', 'mail_mb': '100', 'apps': '1', 'traffic_gb': '10', 'terminal': '1', 'node': '1'})
+    check('plan saved', 'ذخیره شد' in body, alerts(body))
+    a.get('/account/' + TA)
+    st, body = a.post('/account/%s/manage' % TA, {'do': 'plan', 'plan': 'ze2e'})
+    sl = open('/etc/systemd/system/onwebs-u-%s.slice' % TA).read() if os.path.exists('/etc/systemd/system/onwebs-u-%s.slice' % TA) else ''
+    check('plan applied: slice limits', 'اعمال شد' in body and 'MemoryMax=512M' in sl and 'CPUQuota=50%' in sl, (alerts(body), sl))
+    st, body = c.post('/databases', {'do': 'create_db', 'name': 'lim1'})
+    check('db within plan', 'ساخته شد' in body, alerts(body))
+    st, body = c.post('/databases', {'do': 'create_db', 'name': 'lim2'})
+    check('db over plan blocked', 'سقف پکیج' in body, alerts(body))
+    st, body = a.post('/plans', {'do': 'delete', 'slug': 'ze2e'})
+    check('plan in use cannot be deleted', 'فعال است' in body, alerts(body))
+
+    print('== Node apps')
+    ND = 'node-' + TD
+    st, body = c.post('/apps', {'do': 'create', 'domain': ND, 'dir': '', 'entry': 'app.js', 'mem_mb': '9999', 'node': '/opt/node20'})
+    check('node app created', 'ساخته و روشن شد' in body, alerts(body))
+    time.sleep(3)
+    out = subprocess.run(['curl', '-s', '--resolve', ND + ':80:127.0.0.1', 'http://%s/' % ND], capture_output=True, text=True).stdout
+    check('node app serves through nginx', ND in out and 'Node v' in out, out[:200])
+    unit = [x for x in helper('acct.get', {'user': TA})['data']['domains'] if x['name'] == ND][0]['unit']
+    pid = subprocess.run(['systemctl', 'show', '-P', 'MainPID', unit], capture_output=True, text=True).stdout.strip()
+    usr = subprocess.run(['ps', '-o', 'user=', '-p', pid], capture_output=True, text=True).stdout.strip()
+    check('node app runs as account user', usr == TA, (pid, usr))
+    ucat = open('/etc/systemd/system/%s.service' % unit).read()
+    check('node app memory capped by plan', 'MemoryMax=512M' in ucat and 'onwebs-u-%s.slice' % TA in ucat)
+    st, body = c.post('/apps', {'do': 'env', 'domain': ND, 'env': 'FOO=bar\nAPI_KEY=x y'})
+    check('env saved', 'ذخیره شد' in body, alerts(body))
+    st, body = c.get('/apps?app=' + ND)
+    check('app detail: env + log', 'FOO=bar' in body and 'لاگ اپ' in body)
+    st, body = c.post('/apps', {'do': 'action', 'domain': ND, 'act': 'restart'})
+    check('app restart', 'وضعیت فعلی: active' in body, alerts(body))
+    st, body = c.post('/apps', {'do': 'npm', 'domain': ND, 'cmd': 'install'})
+    check('npm without package.json explained', 'package.json' in body, alerts(body))
+    st, body = c.post('/apps', {'do': 'create', 'domain': 'node2-' + TD, 'dir': '', 'entry': 'app.js', 'mem_mb': '128', 'node': '/opt/node20'})
+    check('second app over plan blocked', 'سقف پکیج' in body, alerts(body))
+    st, body = c.get('/urls')
+    check('node app in URL manager', ND in body and 'Node.js' in body)
+
+    print('== caches')
+    c.post('/files', {'dir': 'public_html', 'do': 'mkdir', 'name': 'wp-content'})
+    c.post('/files', {'dir': 'public_html/wp-content', 'do': 'mkdir', 'name': 'cache'})
+    c.post('/files', {'dir': 'public_html/wp-content/cache', 'do': 'touch', 'name': 'page.html'})
+    st, body = c.get('/cache')
+    check('cache page finds WordPress cache', 'public_html/wp-content/cache' in body)
+    st, body = c.post('/cache', {'do': 'dirs', 'paths[]': 'public_html/wp-content/cache'})
+    lst = helper('fs.list', {'user': TA, 'path': 'public_html/wp-content/cache'})['data']['entries']
+    check('cache cleared', 'کش پاک شد' in body and not lst, alerts(body))
+    st, body = c.post('/cache', {'do': 'dirs', 'paths[]': 'public_html'})
+    check('non-cache folder refused', 'کش نیست' in body, alerts(body))
+    st, body = c.post('/cache', {'do': 'opcache', 'php': '8.3'})
+    check('opcache refresh', 'تازه شد' in body or 'یک دقیقه' in body, alerts(body))
+
+    print('== terminal')
+    st, body = c.get('/terminal')
+    check('client terminal requires 2FA first', 'ورود دومرحله‌ای' in body)
+    a.get('/account/%s/terminal' % TA)
+    time.sleep(31 - int(time.time()) % 30)
+    st, body = a.post('/account/%s/terminal' % TA, {'code': '123456'})
+    check('terminal: wrong code refused', 'درست نیست' in body)
+    st, body = a.post('/account/%s/terminal' % TA, {'code': totp(secret)})
+    m = re.search(r'data-ticket="([A-Za-z0-9_-]+)"', body)
+    check('terminal ticket after 2FA', bool(m), alerts(body))
+    if m:
+        s, stt, rest = ws_open(ADMIN, 'https://evil.example')
+        check('terminal: foreign origin refused', stt == '403', stt)
+        s.close()
+        s, stt, rest = ws_open(ADMIN, 'https://' + ADMIN)
+        check('terminal: websocket upgrade', stt == '101', stt)
+        ws_send(s, json.dumps({'ticket': m.group(1), 'cols': 100, 'rows': 30}), 1)
+        ws_send(s, 'echo "U=$(id -un) G=$(id -Gn) R=$(id -u)"; ls /home/%s >/dev/null 2>&1 && echo OTHER=yes || echo OTHER=no; echo END$((40+2))\n' % OA)
+        out = ws_read_until(s, rest, b'END42').decode('utf-8', 'replace')
+        check('terminal runs as account user, not root', ('U=' + TA) in out and 'R=0' not in out, out[-300:])
+        check('terminal cannot read other accounts', 'OTHER=no' in out, out[-200:])
+        ws_send(s, 'exit\n')
+        s.close()
+        s, stt, rest = ws_open(ADMIN, 'https://' + ADMIN)
+        ws_send(s, json.dumps({'ticket': m.group(1), 'cols': 80, 'rows': 24}), 1)
+        out = ws_read_until(s, rest, b'expired', 8)
+        check('terminal ticket is single-use', b'expired' in out, out[:200])
+        s.close()
+    time.sleep(2)
+    check('terminal session recorded', any(TA in f for f in os.listdir('/var/log/onwebs-panel/term')))
+
+    print('== cleanup v1.1')
+    st, body = c.post('/apps', {'do': 'delete', 'domain': ND, 'confirm': ND})
+    check('node app deleted', 'اپ حذف شد' in body and subprocess.run(['systemctl', 'is-active', unit], capture_output=True, text=True).stdout.strip() != 'active', alerts(body))
+    st, body = a.post('/account/%s/manage' % TA, {'do': 'plan', 'plan': ''})
+    st, body = a.post('/plans', {'do': 'delete', 'slug': 'ze2e'})
+    check('plan deleted', 'حذف شد' in body, alerts(body))
 
 
 def main():
@@ -276,7 +502,7 @@ def main():
     st, body = c.post('/files', {'dir': 'public_html', 'do': 'rename', 'sel[]': '../../' + OA, 'name': 'x'})
     check('rename outside home blocked', 'نامعتبر' in body or 'خارج' in body or 'پیدا نشد' in body, re.findall(r'class="alert[^"]*">([^<]+)', body))
     st, body = c.post('/files', {'dir': 'public_html', 'do': 'delete', 'sel[]': ['e2e', 'e2e.zip']})
-    check('delete', 'انجام شد' in body)
+    check('delete goes to trash', 'سطل زباله' in body, re.findall(r'class="alert[^"]*">([^<]+)', body))
     # symlink escape: a link the user creates (e.g. via PHP) must not let the panel read files outside home
     host = open('/etc/hostname').read().strip()
     os.symlink('/etc/hostname', '/home/%s/public_html/sh' % TA)
@@ -373,6 +599,8 @@ def main():
     check('mailbox deleted', 'حذف شد' in body)
 
     print('== rate limiting / fail2ban log')
+    v11(a, c, secret)
+
     b = Browser(CLIENT); b.get('/login')
     for _ in range(7):
         b.post('/login', {'username': TA, 'password': 'nope-nope-1'})

@@ -1,0 +1,9 @@
+[Unit]
+Description=OnWebs Panel usage collector (CPU, RAM, disk, network, per-account usage, site visits)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 -I /usr/local/lib/onwebs-panel/paneld.py collect
+Nice=10
+IOSchedulingClass=idle
+TimeoutStartSec=300

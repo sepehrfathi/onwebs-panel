@@ -255,6 +255,8 @@ def _fs_list(home, rel):
     out = []
     with os.scandir(d) as it:
         for e in it:
+            if e.name == TRASH and d == os.path.realpath(home):
+                continue
             try:
                 st = e.stat(follow_symlinks=False)
             except OSError:
@@ -451,14 +453,7 @@ def unit_state(u):
 
 
 def op_sys_health(args, actor):
-    units = list(CORE_UNITS)
-    p = run(['systemctl', 'list-units', '--type=service', '--all', '--no-legend', '--plain', 'onwebs-node@*'], check=False)
-    units += [l.split()[0].removesuffix('.service') for l in p.stdout.decode().splitlines() if l.strip()]
-    for a in reg()['accounts'].values():
-        for d in a['domains']:
-            if d.get('unit') and d['unit'] not in units:
-                units.append(d['unit'])
-    out = [{'unit': u, 'state': unit_state(u)} for u in units]
+    out = [{'unit': u, 'state': unit_state(u)} for u in tracked_units()]
     la = os.getloadavg()
     mem = {}
     for l in open('/proc/meminfo'):
@@ -512,16 +507,42 @@ def php_socket(domain):
         return (None, None)
 
 
+CERT_MAP = {'t': 0, 'map': {}}
+
+
+def cert_map():
+    """name -> (cert path, notAfter) over every Let's Encrypt certificate (certs are often named per site group, not per domain)."""
+    live = '/etc/letsencrypt/live'
+    try:
+        stamp = max([os.path.getmtime(live)] + [os.path.getmtime(os.path.join(live, d, 'cert.pem')) for d in os.listdir(live) if os.path.exists(os.path.join(live, d, 'cert.pem'))])
+    except OSError:
+        return {}
+    if CERT_MAP['t'] == stamp:
+        return CERT_MAP['map']
+    m = {}
+    for d in os.listdir(live):
+        f = os.path.join(live, d, 'cert.pem')
+        if not os.path.exists(f):
+            continue
+        p = run(['openssl', 'x509', '-noout', '-enddate', '-ext', 'subjectAltName', '-in', f], check=False)
+        txt = p.stdout.decode()
+        e = re.search(r'notAfter=(.+)', txt)
+        if not e:
+            continue
+        exp = datetime.datetime.strptime(e.group(1).strip(), '%b %d %H:%M:%S %Y %Z')
+        for n in re.findall(r'DNS:([^,\s]+)', txt):
+            if n not in m or m[n][1] < exp:
+                m[n] = (f, exp)
+    CERT_MAP.update(t=stamp, map=m)
+    return m
+
+
 def cert_info(domain):
-    f = '/etc/letsencrypt/live/%s/cert.pem' % domain
-    if not os.path.exists(f):
+    x = cert_map().get(domain)
+    if not x:
         return None
-    p = run(['openssl', 'x509', '-noout', '-enddate', '-in', f], check=False)
-    m = re.search(r'notAfter=(.+)', p.stdout.decode())
-    if not m:
-        return None
-    exp = datetime.datetime.strptime(m.group(1).strip(), '%b %d %H:%M:%S %Y %Z')
-    return {'expires': exp.strftime('%F'), 'days': (exp - datetime.datetime.utcnow()).days}
+    exp = x[1]
+    return {'expires': exp.strftime('%F'), 'days': (exp - datetime.datetime.utcnow()).days, 'cert': os.path.basename(os.path.dirname(x[0]))}
 
 
 def acct_view(u, a):
@@ -544,6 +565,7 @@ def acct_view(u, a):
         x['ssl'] = cert_info(d['name'])
         doms.append(x)
     v['domains'] = doms
+    v['plan_info'] = plan_of(a)
     return v
 
 
@@ -610,6 +632,7 @@ server {{
     listen [::]:80;
     server_name {names};
     access_log /var/log/nginx/{slug}.access.log;
+    include snippets/onwebs-traffic.conf;
     error_log  /var/log/nginx/{slug}.error.log warn;
     client_max_body_size 128m;
     limit_conn onwebs_conn 80;
@@ -703,7 +726,14 @@ def op_acct_create(args, actor):
     u = s(args, 'user', RE_USER)
     label = s(args, 'label', RE_LABEL)
     d = s(args, 'domain', RE_DOMAIN)
-    gb = i(args, 'quota_gb', 1, 200)
+    plan = args.get('plan') or ''
+    if plan:
+        s(args, 'plan', RE_SLUG)
+        if plan not in plans():
+            raise Bad('unknown plan')
+        gb = plans()[plan]['disk_gb']
+    else:
+        gb = i(args, 'quota_gb', 1, 500)
     ver = s(args, 'php', None)
     if ver not in PHP_VERSIONS:
         raise Bad('invalid php')
@@ -756,11 +786,14 @@ def op_acct_create(args, actor):
         a = {'label': label, 'volume': img, 'system': False, 'suspended': False, 'created': now(),
              'nginx': ['site-' + u], 'db_prefix': u + '_', 'mail_domains': [d],
              'domains': [{'name': d, 'type': 'php', 'docroot': 'public_html'}]}
+        if plan:
+            a['plan'] = plan
         write_cfg('/etc/nginx/sites-available/site-' + u, NGINX_TMPL.format(slug=u, user=u, names=nginx_names(a)))
         os.symlink('/etc/nginx/sites-available/site-' + u, '/etc/nginx/sites-enabled/site-' + u); done.append('nginx')
         reload_fpm(ver)
         reload_web()
         r = reg(); r['accounts'][u] = a; save_reg(r)
+        apply_limits(u, a)
         return acct_view(u, a)
     except Exception:
         # best-effort rollback of a half-made account
@@ -806,7 +839,9 @@ def op_domain_add(args, actor):
     if ver not in PHP_VERSIONS:
         raise Bad('invalid php')
     check_new_domain(d)
-    if len(a['nginx']) != 1:
+    check_limit(a, 'domains', len(a['domains']))
+    mainf = [x for x in a['nginx'] if x == 'site-' + u] or [x for x in a['nginx'] if not x.startswith('app-')]
+    if len(mainf) != 1:
         raise Bad('account has several nginx files: edit by hand')
     def mk(home, rel):
         p = confine(home, rel)
@@ -823,9 +858,9 @@ def op_domain_add(args, actor):
     write_apache(u, d, docroot, sock)
     a['domains'].append({'name': d, 'type': 'php', 'docroot': docroot})
     a.setdefault('mail_domains', []).append(d)
-    nf = '/etc/nginx/sites-available/' + a['nginx'][0]
+    nf = '/etc/nginx/sites-available/' + mainf[0]
     txt = open(nf).read()
-    txt2 = re.sub(r'server_name\s+[^;]+;', 'server_name ' + nginx_names(a) + ';', txt)
+    txt2 = re.sub(r'server_name\s+[^;]+;', 'server_name ' + nginx_names({'domains': [x for x in a['domains'] if x.get('type') != 'node']}) + ';', txt)
     write_cfg(nf, txt2)
     try:
         reload_web()
@@ -974,6 +1009,14 @@ def op_acct_delete(args, actor):
                 backup_cfg(p); os.unlink(p)
         if d.get('unit'):
             run(['systemctl', 'disable', '--now', d['unit']], check=False)
+        if d.get('managed'):
+            for p in ('/etc/systemd/system/%s.service' % d['unit'], d.get('envfile')):
+                if p and os.path.exists(p):
+                    backup_cfg(p); os.unlink(p)
+    sl = '/etc/systemd/system/' + slice_name(u)
+    if os.path.exists(sl):
+        backup_cfg(sl); os.unlink(sl)
+    run(['systemctl', 'daemon-reload'], check=False)
     for ver in PHP_VERSIONS:
         pd = '/etc/php/%s/fpm/pool.d' % ver
         if not os.path.isdir(pd):
@@ -1053,7 +1096,7 @@ def op_ssl_issue(args, actor):
         raise Bad('account is suspended')
     email = conf().get('admin_email')
     names = ['-d', d]
-    if args.get('www', True):
+    if args.get('www', True) and resolve('www.' + d) and all(x in server_ips() for x in resolve('www.' + d)):
         names += ['-d', 'www.' + d]
     for nf in a['nginx']:
         backup_cfg('/etc/nginx/sites-available/' + nf)
@@ -1117,6 +1160,9 @@ def op_db_list(args, actor):
 def op_db_create(args, actor):
     u, a = acct(args)
     n = db_name(args, a)
+    if limit(a, 'dbs') is not None:
+        have = [x for x in mysql("SELECT schema_name FROM information_schema.schemata WHERE schema_name LIKE '%s';" % like_prefix(a['db_prefix'])).split() if x]
+        check_limit(a, 'dbs', len(have))
     mysql('CREATE DATABASE `%s` CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci;' % n)
     return True
 
@@ -1280,7 +1326,10 @@ def paths_arg(args):
 
 
 def op_fs_delete(args, actor):
-    u, a = acct(args); return as_user(u, _fs_delete, paths_arg(args))
+    u, a = acct(args)
+    if args.get('skip_trash'):
+        return as_user(u, _fs_delete, paths_arg(args))
+    return as_user(u, _trash_put, paths_arg(args), time.time())
 
 
 def op_fs_chmod(args, actor):
@@ -1508,6 +1557,1507 @@ def op_audit_tail(args, actor):
     return out
 
 
+
+# =====================================================================================================
+# v1.1 — usage metrics & visits, forecasts, hosting plans, Node apps, caches, terminal tickets
+# =====================================================================================================
+import sqlite3
+
+MDIR = '/var/lib/onwebs-panel-metrics'
+MDB = MDIR + '/metrics.db'
+TRAFFIC_LOG = '/var/log/nginx/ow-traffic.log'
+PLANS = ETC + '/plans.json'
+APPS_ENV = ETC + '/apps'
+TERM_DIR = '/run/onwebs-panel/term'
+NODE_ROOTS = ('/opt/node20', '/opt/node22', '/opt/node18')
+LISTEN_PORT_CJS = '/usr/local/lib/onwebs-panel/listen-port.cjs'
+RE_ENVKEY = re.compile(r'^[A-Za-z_][A-Za-z0-9_]{0,63}$')
+RE_ENTRY = re.compile(r'^[A-Za-z0-9._-]{1,80}(/[A-Za-z0-9._-]{1,80}){0,5}$')
+RE_SLUG = re.compile(r'^[a-z][a-z0-9-]{1,30}$')
+BOT_RX = re.compile(r'bot|crawl|spider|slurp|curl|wget|python|http-?client|go-http|headless|monitor|uptime|lighthouse|'
+                    r'facebookexternalhit|preview|scan|fetch|java/|okhttp|axios|node-fetch|semrush|ahrefs|mj12|dataprovider|zgrab', re.I)
+ASSET_RX = re.compile(r'\.(css|js|mjs|map|png|jpe?g|gif|webp|avif|svg|ico|woff2?|ttf|eot|otf|mp4|webm|mp3|json|xml|txt|pdf|zip|gz)$', re.I)
+NOPV_RX = re.compile(r'^/(wp-json|wp-admin/admin-ajax\.php|_next/|api/|xmlrpc\.php|wp-cron\.php|\.well-known/|favicon|robots\.txt|sitemap)', re.I)
+RANGES = {'24h': (86400, 300, 0), '7d': (7 * 86400, 3600, 1), '30d': (30 * 86400, 6 * 3600, 1), '365d': (365 * 86400, 86400, 1)}
+
+
+# ---------- metrics storage ----------
+def mdb():
+    os.makedirs(MDIR, mode=0o700, exist_ok=True)
+    c = sqlite3.connect(MDB, timeout=30)
+    c.execute('PRAGMA journal_mode=WAL')
+    c.executescript('''
+    CREATE TABLE IF NOT EXISTS sys(ts INTEGER, r INTEGER, cpu REAL, load REAL, mem INTEGER, mem_total INTEGER, swap INTEGER,
+        disk INTEGER, disk_total INTEGER, rx REAL, tx REAL, rd REAL, wr REAL, PRIMARY KEY(r, ts));
+    CREATE TABLE IF NOT EXISTS unit(ts INTEGER, r INTEGER, name TEXT, cpu REAL, mem INTEGER, PRIMARY KEY(r, name, ts));
+    CREATE TABLE IF NOT EXISTS acct(ts INTEGER, r INTEGER, name TEXT, cpu REAL, mem INTEGER, disk INTEGER, PRIMARY KEY(r, name, ts));
+    CREATE TABLE IF NOT EXISTS web(ts INTEGER, r INTEGER, host TEXT, req INTEGER, bytes INTEGER, pv INTEGER, bots INTEGER,
+        s4 INTEGER, s5 INTEGER, PRIMARY KEY(r, host, ts));
+    CREATE TABLE IF NOT EXISTS day(day TEXT, host TEXT, req INTEGER DEFAULT 0, bytes INTEGER DEFAULT 0, pv INTEGER DEFAULT 0,
+        uv INTEGER DEFAULT 0, bots INTEGER DEFAULT 0, s4 INTEGER DEFAULT 0, s5 INTEGER DEFAULT 0, mobile INTEGER DEFAULT 0, PRIMARY KEY(day, host));
+    CREATE TABLE IF NOT EXISTS vis(day TEXT, host TEXT, h TEXT, PRIMARY KEY(day, host, h));
+    CREATE TABLE IF NOT EXISTS top(day TEXT, host TEXT, kind TEXT, k TEXT, n INTEGER, PRIMARY KEY(day, host, kind, k));
+    CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
+    ''')
+    return c
+
+
+def st_get(c, k, default=None):
+    r = c.execute('SELECT v FROM state WHERE k=?', (k,)).fetchone()
+    return json.loads(r[0]) if r else default
+
+
+def st_set(c, k, v):
+    c.execute('INSERT INTO state(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v=excluded.v', (k, json.dumps(v)))
+
+
+def host_map():
+    """host -> (account, canonical domain) for every domain in the registry (with and without www.)."""
+    m = {}
+    for u, a in reg()['accounts'].items():
+        for d in a['domains']:
+            m[d['name']] = (u, d['name'])
+            m['www.' + d['name']] = (u, d['name'])
+    return m
+
+
+def tracked_units():
+    units = list(CORE_UNITS)
+    p = run(['systemctl', 'list-units', '--type=service', '--all', '--no-legend', '--plain', 'onwebs-node@*', 'ow-app-*'], check=False)
+    units += [l.split()[0].removesuffix('.service') for l in p.stdout.decode().splitlines() if l.strip()]
+    for a in reg()['accounts'].values():
+        for d in a['domains']:
+            if d.get('unit') and d['unit'] not in units:
+                units.append(d['unit'])
+    return units
+
+
+def unit_cgroups(units):
+    """{unit: (cpu usage usec, memory bytes)} read from each unit's cgroup (works for units in custom slices too)."""
+    out = {}
+    if not units:
+        return out
+    p = run(['systemctl', 'show', '-p', 'Id,ControlGroup'] + [u + '.service' for u in units], check=False)
+    for blk in p.stdout.decode().split('\n\n'):
+        kv = dict(l.split('=', 1) for l in blk.splitlines() if '=' in l)
+        cgp, uid = kv.get('ControlGroup'), kv.get('Id', '').removesuffix('.service')
+        if not cgp or not uid:
+            continue
+        base = '/sys/fs/cgroup' + cgp
+        try:
+            usec = int([l for l in open(base + '/cpu.stat') if l.startswith('usage_usec')][0].split()[1])
+            out[uid] = (usec, int(open(base + '/memory.current').read()))
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+
+def cg_read(unit):
+    return unit_cgroups([unit]).get(unit)
+
+
+def proc_by_uid(uids):
+    """Sum CPU ticks and RSS per uid over live processes (approximate per-account usage)."""
+    tick = os.sysconf('SC_CLK_TCK')
+    page = os.sysconf('SC_PAGE_SIZE')
+    out = {u: [0.0, 0] for u in uids.values()}
+    rev = {v: k for k, v in uids.items()}
+    for pid in os.listdir('/proc'):
+        if not pid.isdigit():
+            continue
+        try:
+            uid = os.stat('/proc/' + pid).st_uid
+            if uid not in rev:
+                continue
+            f = open('/proc/%s/stat' % pid).read()
+            parts = f[f.rindex(')') + 2:].split()
+            ticks = int(parts[11]) + int(parts[12])
+            rss = int(parts[21]) * page
+        except (OSError, ValueError, IndexError):
+            continue
+        o = out[uid]
+        o[0] += ticks / tick
+        o[1] += rss
+    return {rev[k]: v for k, v in out.items()}
+
+
+def collect():
+    """Run every minute by onwebs-panel-metrics.timer (as root)."""
+    c = mdb()
+    now_t = time.time()
+    ts = int(now_t // 60 * 60)
+    prev = st_get(c, 'prev', {})
+    dt = now_t - prev.get('t', 0)
+    cur = {'t': now_t}
+    # cpu
+    f = open('/proc/stat').readline().split()[1:]
+    vals = [int(x) for x in f]
+    idle = vals[3] + vals[4]
+    total = sum(vals[:8])
+    cur['cpu'] = [idle, total]
+    cpu = None
+    if 'cpu' in prev and total > prev['cpu'][1]:
+        cpu = round(100.0 * (1 - (idle - prev['cpu'][0]) / (total - prev['cpu'][1])), 2)
+    # memory, disk
+    mem = {}
+    for l in open('/proc/meminfo'):
+        k, v = l.split(':', 1)
+        mem[k] = int(v.split()[0]) * 1024
+    sv = os.statvfs('/')
+    disk_total = sv.f_blocks * sv.f_frsize
+    disk_used = (sv.f_blocks - sv.f_bfree) * sv.f_frsize
+    # network
+    rx = tx = 0
+    for l in open('/proc/net/dev').readlines()[2:]:
+        name, data = l.split(':', 1)
+        if name.strip() == 'lo':
+            continue
+        d = data.split()
+        rx += int(d[0]); tx += int(d[8])
+    cur['net'] = [rx, tx]
+    # disk io (whole disks only)
+    rd = wr = 0
+    for l in open('/proc/diskstats'):
+        p = l.split()
+        if re.match(r'^(sd[a-z]+|vd[a-z]+|xvd[a-z]+|nvme\d+n\d+)$', p[2]):
+            rd += int(p[5]) * 512; wr += int(p[9]) * 512
+    cur['io'] = [rd, wr]
+    ok = 0 < dt < 600
+    rate = lambda k, idx: round(max(0, (cur[k][idx] - prev[k][idx]) / dt), 1) if ok and k in prev else None
+    c.execute('INSERT OR REPLACE INTO sys VALUES(?,0,?,?,?,?,?,?,?,?,?,?,?)',
+              (ts, cpu if ok else None, round(os.getloadavg()[0], 2), mem['MemTotal'] - mem['MemAvailable'], mem['MemTotal'],
+               mem['SwapTotal'] - mem['SwapFree'], disk_used, disk_total, rate('net', 0), rate('net', 1), rate('io', 0), rate('io', 1)))
+    # services (cgroups)
+    cur['units'] = {}
+    for un, r in unit_cgroups(tracked_units()).items():
+        cur['units'][un] = r[0]
+        p0 = prev.get('units', {}).get(un)
+        ucpu = round(max(0, (r[0] - p0) / 1e6 / dt * 100), 2) if ok and p0 is not None else None
+        c.execute('INSERT OR REPLACE INTO unit VALUES(?,0,?,?,?)', (ts, un, ucpu, r[1]))
+    # accounts (by uid)
+    accts = reg()['accounts']
+    uids = {}
+    for u in accts:
+        try:
+            uids[u] = pwd.getpwnam(u).pw_uid
+        except KeyError:
+            pass
+    usage = proc_by_uid(uids)
+    cur['acct'] = {u: v[0] for u, v in usage.items()}
+    disk_due = ts % 900 == 0 or not st_get(c, 'disk_seen')
+    for u, (secs, rss) in usage.items():
+        p0 = prev.get('acct', {}).get(u)
+        acpu = round(max(0, (secs - p0) / dt * 100), 2) if ok and p0 is not None else None
+        dk = None
+        if disk_due:
+            a = accts[u]
+            home = '/home/' + u
+            if a.get('volume') and os.path.ismount(home):
+                s2 = os.statvfs(home)
+                dk = (s2.f_blocks - s2.f_bfree) * s2.f_frsize
+            else:
+                pdu = run(['du', '-sxb', home], check=False, timeout=240)
+                try:
+                    dk = int(pdu.stdout.split()[0])
+                except (ValueError, IndexError):
+                    dk = None
+        c.execute('INSERT OR REPLACE INTO acct VALUES(?,0,?,?,?,?)', (ts, u, acpu, rss, dk))
+    if disk_due:
+        st_set(c, 'disk_seen', 1)
+    st_set(c, 'prev', cur)
+    try:
+        parse_traffic(c)
+    except Exception as e:  # never let a bad log line stop the system metrics
+        st_set(c, 'traffic_err', '%s: %s' % (type(e).__name__, e))
+    rollup(c, ts)
+    c.commit()
+    c.close()
+
+
+def browser_of(ua):
+    for k, rx in (('Edge', 'Edg/'), ('Opera', 'OPR/'), ('Samsung', 'SamsungBrowser'), ('Chrome', 'Chrome/'), ('Firefox', 'Firefox/'), ('Safari', 'Safari/')):
+        if rx in ua:
+            return k
+    return 'سایر'
+
+
+def parse_traffic(c):
+    if not os.path.exists(TRAFFIC_LOG):
+        return
+    hm = host_map()
+    pos = st_get(c, 'tr_pos', {})
+    st = os.stat(TRAFFIC_LOG)
+    chunks = []
+    if pos.get('ino') and pos['ino'] != st.st_ino:
+        old = TRAFFIC_LOG + '.1'
+        if os.path.exists(old) and os.stat(old).st_ino == pos['ino']:
+            chunks.append((old, pos.get('off', 0)))
+        chunks.append((TRAFFIC_LOG, 0))
+    else:
+        off = pos.get('off', 0)
+        if off > st.st_size:
+            off = 0
+        if not pos:
+            off = max(0, st.st_size - 20 * 1024 * 1024)
+        chunks.append((TRAFFIC_LOG, off))
+    minute = {}
+    days = {}
+    vis = set()
+    tops = {}
+    end_off = 0
+    for path, off in chunks:
+        with open(path, 'rb') as f:
+            f.seek(off)
+            data = f.read(200 * 1024 * 1024)
+            last_nl = data.rfind(b'\n')
+            if last_nl < 0:
+                end_off = off
+                continue
+            data = data[:last_nl + 1]
+            end_off = off + len(data)
+        for line in data.decode('utf-8', 'replace').splitlines():
+            p = line.split('\t')
+            if len(p) < 9:
+                continue
+            try:
+                t = float(p[0]); status = int(p[2]); nbytes = int(p[3])
+            except ValueError:
+                continue
+            host = p[1].lower().split(':')[0]
+            hit = hm.get(host)
+            if not hit:
+                continue
+            dom = hit[1]
+            method, uri, ip, ua, ref = p[4], p[5], p[6], p[7], p[8]
+            m_ts = int(t // 60 * 60)
+            dkey = time.strftime('%Y-%m-%d', time.localtime(t))
+            bot = (ua in ('', '-')) or bool(BOT_RX.search(ua))
+            path_ = uri.split('?', 1)[0]
+            pv = (not bot and method == 'GET' and 200 <= status < 400 and not ASSET_RX.search(path_) and not NOPV_RX.search(path_))
+            row = minute.setdefault((m_ts, dom), [0, 0, 0, 0, 0, 0])
+            row[0] += 1; row[1] += nbytes; row[2] += pv; row[3] += bot; row[4] += 400 <= status < 500; row[5] += status >= 500
+            dr = days.setdefault((dkey, dom), [0, 0, 0, 0, 0, 0, 0])
+            dr[0] += 1; dr[1] += nbytes; dr[2] += pv; dr[3] += bot; dr[4] += 400 <= status < 500; dr[5] += status >= 500
+            if pv:
+                mob = bool(re.search(r'Mobile|Android|iPhone|iPad', ua))
+                dr[6] += mob
+                vis.add((dkey, dom, hashlib.sha1(('%s|%s' % (ip, ua)).encode()).hexdigest()[:16]))
+                k = (dkey, dom, 'p', path_[:150] or '/')
+                tops[k] = tops.get(k, 0) + 1
+                if ref not in ('', '-'):
+                    rh = re.sub(r'^www\.', '', (urllib_host(ref) or ''))
+                    if rh and rh != dom and hm.get(rh, (None, None))[1] != dom:
+                        k = (dkey, dom, 'r', rh[:100])
+                        tops[k] = tops.get(k, 0) + 1
+                k = (dkey, dom, 'b', browser_of(ua))
+                tops[k] = tops.get(k, 0) + 1
+            elif status == 404 and not bot:
+                k = (dkey, dom, 'e', path_[:150])
+                tops[k] = tops.get(k, 0) + 1
+    for (m_ts, dom), r in minute.items():
+        c.execute('''INSERT INTO web VALUES(?,0,?,?,?,?,?,?,?) ON CONFLICT(r, host, ts) DO UPDATE SET req=req+excluded.req,
+                     bytes=bytes+excluded.bytes, pv=pv+excluded.pv, bots=bots+excluded.bots, s4=s4+excluded.s4, s5=s5+excluded.s5''',
+                  (m_ts, dom, *r))
+    for (dk, dom), r in days.items():
+        c.execute('''INSERT INTO day(day,host,req,bytes,pv,bots,s4,s5,mobile) VALUES(?,?,?,?,?,?,?,?,?) ON CONFLICT(day, host) DO UPDATE SET
+                     req=req+excluded.req, bytes=bytes+excluded.bytes, pv=pv+excluded.pv, bots=bots+excluded.bots, s4=s4+excluded.s4,
+                     s5=s5+excluded.s5, mobile=mobile+excluded.mobile''', (dk, dom, *r))
+    c.executemany('INSERT OR IGNORE INTO vis VALUES(?,?,?)', list(vis))
+    for (dk, dom) in {(v[0], v[1]) for v in vis}:
+        n = c.execute('SELECT COUNT(*) FROM vis WHERE day=? AND host=?', (dk, dom)).fetchone()[0]
+        c.execute('UPDATE day SET uv=? WHERE day=? AND host=?', (n, dk, dom))
+    for (dk, dom, kind, k), n in tops.items():
+        c.execute('INSERT INTO top VALUES(?,?,?,?,?) ON CONFLICT(day,host,kind,k) DO UPDATE SET n=n+excluded.n', (dk, dom, kind, k, n))
+    st_set(c, 'tr_pos', {'ino': st.st_ino, 'off': end_off if chunks[-1][0] == TRAFFIC_LOG else 0})
+
+
+def urllib_host(u):
+    m = re.match(r'^[a-z][a-z0-9+.-]*://([^/:?#]+)', u, re.I)
+    return m.group(1).lower() if m else None
+
+
+def rollup(c, ts):
+    """Hourly rows (r=1) from minute rows; prune old data. Idempotent per hour."""
+    last = st_get(c, 'rolled', 0)
+    hour_now = ts // 3600 * 3600
+    start = max(last, hour_now - 72 * 3600) if last else hour_now - 72 * 3600
+    h = start
+    while h < hour_now:
+        e = h + 3600
+        c.execute('''INSERT OR REPLACE INTO sys SELECT ?,1,AVG(cpu),AVG(load),AVG(mem),MAX(mem_total),AVG(swap),MAX(disk),MAX(disk_total),
+                     AVG(rx),AVG(tx),AVG(rd),AVG(wr) FROM sys WHERE r=0 AND ts>=? AND ts<? HAVING COUNT(*)>0''', (h, h, e))
+        c.execute('INSERT OR REPLACE INTO unit SELECT ?,1,name,AVG(cpu),AVG(mem) FROM unit WHERE r=0 AND ts>=? AND ts<? GROUP BY name', (h, h, e))
+        c.execute('INSERT OR REPLACE INTO acct SELECT ?,1,name,AVG(cpu),AVG(mem),MAX(disk) FROM acct WHERE r=0 AND ts>=? AND ts<? GROUP BY name', (h, h, e))
+        c.execute('''INSERT OR REPLACE INTO web SELECT ?,1,host,SUM(req),SUM(bytes),SUM(pv),SUM(bots),SUM(s4),SUM(s5) FROM web
+                     WHERE r=0 AND ts>=? AND ts<? GROUP BY host''', (h, h, e))
+        h = e
+    st_set(c, 'rolled', hour_now)
+    if ts % 3600 < 60:   # hourly housekeeping
+        trash_autopurge()
+        c.execute('DELETE FROM sys WHERE r=0 AND ts<?', (ts - 3 * 86400,))
+        c.execute('DELETE FROM unit WHERE r=0 AND ts<?', (ts - 3 * 86400,))
+        c.execute('DELETE FROM acct WHERE r=0 AND ts<?', (ts - 3 * 86400,))
+        c.execute('DELETE FROM web WHERE r=0 AND ts<?', (ts - 3 * 86400,))
+        for t in ('sys', 'unit', 'acct', 'web'):
+            c.execute('DELETE FROM %s WHERE r=1 AND ts<?' % t, (ts - 800 * 86400,))
+        yday = time.strftime('%Y-%m-%d', time.localtime(ts - 2 * 86400))
+        c.execute('DELETE FROM vis WHERE day<?', (yday,))
+        # keep the 40 biggest entries per day/site/kind once a day is over
+        today = time.strftime('%Y-%m-%d', time.localtime(ts))
+        c.execute('''DELETE FROM top WHERE day<? AND rowid IN (SELECT rowid FROM (SELECT rowid, ROW_NUMBER() OVER
+                     (PARTITION BY day, host, kind ORDER BY n DESC) rn FROM top WHERE day<?) WHERE rn>40)''', (today, today))
+        c.execute('DELETE FROM top WHERE day<?', (time.strftime('%Y-%m-%d', time.localtime(ts - 400 * 86400)),))
+
+
+# ---------- metrics queries ----------
+def rng(args):
+    r = args.get('range', '24h')
+    if r not in RANGES:
+        raise Bad('invalid range')
+    return r, RANGES[r]
+
+
+def series(c, sql_cols, table, where, params, span, bucket, res, agg='AVG'):
+    since = int(time.time()) - span
+    cols = ', '.join('%s(%s)' % (agg if not isinstance(x, tuple) else x[0], x if not isinstance(x, tuple) else x[1]) for x in sql_cols)
+    q = 'SELECT (ts/%d)*%d AS b, %s FROM %s WHERE r=? AND ts>=? %s GROUP BY b ORDER BY b' % (bucket, bucket, cols, table, where)
+    return [list(r) for r in c.execute(q, (res, since, *params))]
+
+
+def linfit(pts):
+    """Least squares on [(x, y)]; returns slope per x-unit, or None."""
+    pts = [(x, y) for x, y in pts if y is not None]
+    n = len(pts)
+    if n < 2:
+        return None
+    mx = sum(p[0] for p in pts) / n
+    my = sum(p[1] for p in pts) / n
+    den = sum((p[0] - mx) ** 2 for p in pts)
+    if den == 0:
+        return None
+    return sum((p[0] - mx) * (p[1] - my) for p in pts) / den
+
+
+def disk_forecast(rows, total):
+    """rows: [(ts, used)] newest last. Days until full at the recent growth rate."""
+    rows = [(t, v) for t, v in rows if v is not None]
+    if len(rows) < 3 or not total:
+        return None
+    span_h = (rows[-1][0] - rows[0][0]) / 3600
+    slope = linfit([(t / 86400, v) for t, v in rows])   # bytes/day
+    used = rows[-1][1]
+    out = {'used': used, 'total': total, 'per_day': slope, 'span_h': round(span_h, 1), 'confidence': 'high' if span_h >= 24 * 7 else ('mid' if span_h >= 48 else 'low')}
+    if slope and slope > 1024 * 1024:   # growing more than 1 MB/day
+        out['days_left'] = max(0, int((total - used) / slope))
+    return out
+
+
+def op_metrics_sys(args, actor):
+    r, (span, bucket, res) = rng(args)
+    c = mdb()
+    try:
+        cpus = os.cpu_count()
+        s_ = series(c, ['cpu', 'load', 'mem', 'mem_total', 'swap', 'disk', 'disk_total', 'rx', 'tx', 'rd', 'wr'], 'sys', '', (), span, bucket, res)
+        cpu_max = series(c, [('MAX', 'cpu')], 'sys', '', (), span, bucket, res)
+        latest_u = c.execute('SELECT MAX(ts) FROM unit WHERE r=0').fetchone()[0] or 0
+        units = [{'unit': n, 'cpu': cp, 'mem': m} for n, cp, m in c.execute('SELECT name, cpu, mem FROM unit WHERE r=0 AND ts=? ORDER BY mem DESC', (latest_u,))]
+        since = int(time.time()) - span
+        uavg = {n: (cp, m, mx) for n, cp, m, mx in c.execute(
+            'SELECT name, AVG(cpu), AVG(mem), MAX(mem) FROM unit WHERE r=? AND ts>=? GROUP BY name', (res, since))}
+        for u in units:
+            a = uavg.get(u['unit'])
+            if a:
+                u['cpu_avg'], u['mem_avg'], u['mem_max'] = a
+        latest_a = c.execute('SELECT MAX(ts) FROM acct WHERE r=0').fetchone()[0] or 0
+        accts = {n: {'cpu': cp, 'mem': m} for n, cp, m in c.execute('SELECT name, cpu, mem FROM acct WHERE r=0 AND ts=?', (latest_a,))}
+        for n, cp, m in c.execute('SELECT name, AVG(cpu), AVG(mem) FROM acct WHERE r=? AND ts>=? GROUP BY name', (res, since)):
+            accts.setdefault(n, {}).update({'cpu_avg': cp, 'mem_avg': m})
+        for n, dk in c.execute('SELECT name, disk FROM acct WHERE r=0 AND disk IS NOT NULL AND ts=(SELECT MAX(ts) FROM acct a2 WHERE a2.name=acct.name AND a2.r=0 AND a2.disk IS NOT NULL)'):
+            accts.setdefault(n, {})['disk'] = dk
+        day0 = time.strftime('%Y-%m-%d', time.localtime(since))
+        hm = host_map()
+        sites = []
+        for host, req, by, pv, uv, s5 in c.execute('SELECT host, SUM(req), SUM(bytes), SUM(pv), SUM(uv), SUM(s5) FROM day WHERE day>=? GROUP BY host ORDER BY SUM(pv) DESC', (day0,)):
+            if host not in hm:
+                continue   # domain no longer on this server
+            sites.append({'host': host, 'acct': hm.get(host, ('-',))[0], 'req': req, 'bytes': by, 'pv': pv, 'uv': uv, 's5': s5})
+        for st in sites:
+            accts.setdefault(st['acct'], {})
+            accts[st['acct']]['bytes'] = accts[st['acct']].get('bytes', 0) + st['bytes']
+            accts[st['acct']]['pv'] = accts[st['acct']].get('pv', 0) + st['pv']
+        web = series(c, [('SUM', 'req'), ('SUM', 'bytes'), ('SUM', 'pv'), ('SUM', 's5')], 'web', '', (), span, bucket, res)
+        # forecasts and capacity, always from the longest history available
+        drow = [(t, v) for t, v in c.execute('SELECT (ts/86400)*86400, MAX(disk) FROM sys WHERE r=1 AND ts>=? GROUP BY ts/86400 ORDER BY 1', (int(time.time()) - 30 * 86400,))]
+        if len(drow) < 3:
+            drow = [(t, v) for t, v in c.execute('SELECT ts, disk FROM sys WHERE r=1 ORDER BY ts')] or [(t, v) for t, v in c.execute('SELECT ts, disk FROM sys WHERE r=0 AND ts % 600 = 0 ORDER BY ts')]
+        st = os.statvfs('/')
+        fc = {'disk': disk_forecast(drow, st.f_blocks * st.f_frsize)}
+        w = int(time.time()) - 7 * 86400
+        cpu7 = [x[0] for x in c.execute('SELECT cpu FROM sys WHERE r=0 AND cpu IS NOT NULL AND ts>=? ORDER BY cpu', (w,))]
+        mem7 = [x[0] for x in c.execute('SELECT mem FROM sys WHERE r=0 AND ts>=? ORDER BY mem', (w,))]
+        hist_h = (time.time() - (c.execute('SELECT MIN(ts) FROM sys').fetchone()[0] or time.time())) / 3600
+        mem = {}
+        for l in open('/proc/meminfo'):
+            k, v = l.split(':', 1)
+            mem[k] = int(v.split()[0]) * 1024
+        pct = lambda arr, q: arr[min(len(arr) - 1, int(len(arr) * q))] if arr else None
+        fc['cpu'] = {'p95': pct(cpu7, .95), 'avg': (sum(cpu7) / len(cpu7)) if cpu7 else None, 'max': cpu7[-1] if cpu7 else None, 'cores': cpus}
+        fc['mem'] = {'p95': pct(mem7, .95), 'max': mem7[-1] if mem7 else None, 'total': mem['MemTotal'],
+                     'swap_used': mem['SwapTotal'] - mem['SwapFree'], 'swap_total': mem['SwapTotal']}
+        tw = c.execute('SELECT SUM(pv), SUM(bytes) FROM day WHERE day>=?', (time.strftime('%Y-%m-%d', time.localtime(time.time() - 6 * 86400)),)).fetchone()
+        lw = c.execute('SELECT SUM(pv), SUM(bytes) FROM day WHERE day>=? AND day<?', (time.strftime('%Y-%m-%d', time.localtime(time.time() - 13 * 86400)),
+                                                                                  time.strftime('%Y-%m-%d', time.localtime(time.time() - 6 * 86400)))).fetchone()
+        fc['traffic'] = {'this_week_pv': tw[0], 'this_week_bytes': tw[1], 'last_week_pv': lw[0], 'last_week_bytes': lw[1]}
+        fc['history_h'] = round(hist_h, 1)
+        return {'range': r, 'bucket': bucket, 'cpus': cpus, 'sys': s_, 'cpu_max': cpu_max, 'units': units, 'accts': accts, 'sites': sites,
+                'web': web, 'forecast': fc, 'traffic_err': st_get(c, 'traffic_err')}
+    finally:
+        c.close()
+
+
+def op_metrics_acct(args, actor):
+    u, a = acct(args)
+    r, (span, bucket, res) = rng(args)
+    names = [d['name'] for d in a['domains']]
+    host = args.get('host') or ''
+    if host and host not in names:
+        raise Bad('domain not in this account')
+    hosts = [host] if host else names
+    c = mdb()
+    try:
+        since = int(time.time()) - span
+        res_ = series(c, ['cpu', 'mem'], 'acct', 'AND name=?', (u,), span, bucket, res)
+        disk = series(c, [('MAX', 'disk')], 'acct', 'AND name=? AND disk IS NOT NULL', (u,), span, max(bucket, 3600 if res else 900), res)
+        ph = ','.join('?' * len(hosts))
+        web = series(c, [('SUM', 'req'), ('SUM', 'bytes'), ('SUM', 'pv'), ('SUM', 's4'), ('SUM', 's5')], 'web', 'AND host IN (%s)' % ph, tuple(hosts), span, bucket, res)
+        day0 = time.strftime('%Y-%m-%d', time.localtime(since))
+        days = [list(x) for x in c.execute('SELECT day, SUM(pv), SUM(uv), SUM(req), SUM(bytes), SUM(bots), SUM(s4), SUM(s5), SUM(mobile) FROM day WHERE host IN (%s) AND day>=? GROUP BY day ORDER BY day' % ph, (*hosts, day0))]
+        per = [list(x) for x in c.execute('SELECT host, SUM(pv), SUM(uv), SUM(req), SUM(bytes), SUM(s5) FROM day WHERE host IN (%s) AND day>=? GROUP BY host ORDER BY SUM(pv) DESC' % ph, (*hosts, day0))]
+        tops = {}
+        for kind in ('p', 'r', 'b', 'e'):
+            tops[kind] = [list(x) for x in c.execute('SELECT %s, SUM(n) FROM top WHERE host IN (%s) AND day>=? AND kind=? GROUP BY 1 ORDER BY 2 DESC LIMIT 15'
+                                                    % ('host || k' if not host and kind in ('p', 'e') and len(hosts) > 1 else 'k', ph), (*hosts, day0, kind))]
+        month0 = time.strftime('%Y-%m-01')
+        mb = c.execute('SELECT SUM(bytes), SUM(pv) FROM day WHERE host IN (%s) AND day>=?' % ','.join('?' * len(names)), (*names, month0)).fetchone()
+        drows = [(t, v) for t, v in c.execute('SELECT (ts/86400)*86400, MAX(disk) FROM acct WHERE r=1 AND name=? AND disk IS NOT NULL GROUP BY 1 ORDER BY 1', (u,))]
+        if len(drows) < 3:
+            drows = [(t, v) for t, v in c.execute('SELECT ts, disk FROM acct WHERE name=? AND disk IS NOT NULL ORDER BY ts', (u,))]
+        v = acct_view(u, a)
+        total = v.get('disk_total') or (plan_of(a) or {}).get('disk_gb', 0) * 1024 ** 3
+        return {'range': r, 'bucket': bucket, 'res': res_, 'disk': disk, 'web': web, 'days': days, 'per': per, 'tops': tops,
+                'month_bytes': mb[0] or 0, 'month_pv': mb[1] or 0, 'forecast': disk_forecast(drows, total) if total else None,
+                'disk_used': v.get('disk_used'), 'disk_total': v.get('disk_total'), 'plan': plan_of(a), 'hosts': names}
+    finally:
+        c.close()
+
+
+def op_metrics_spark(args, actor):
+    """Small 24h series for the dashboard."""
+    c = mdb()
+    try:
+        return {'sys': series(c, ['cpu', 'mem', 'mem_total', 'rx', 'tx'], 'sys', '', (), 86400, 900, 0),
+                'web': series(c, [('SUM', 'pv'), ('SUM', 'req')], 'web', '', (), 86400, 900, 0),
+                'today': c.execute('SELECT SUM(pv), SUM(uv), SUM(req), SUM(bytes) FROM day WHERE day=?', (time.strftime('%Y-%m-%d'),)).fetchone()}
+    finally:
+        c.close()
+
+
+# ---------- hosting plans ----------
+PLAN_INT = {'disk_gb': (1, 2000), 'ram_mb': (128, 65536), 'cpu_pct': (10, 3200), 'domains': (1, 500), 'dbs': (0, 500),
+            'mailboxes': (0, 5000), 'mail_mb': (10, 102400), 'apps': (0, 50), 'traffic_gb': (0, 100000)}
+
+
+def plans():
+    return load_json(PLANS, {'plans': {}})['plans']
+
+
+def plan_of(a):
+    p = a.get('plan')
+    return dict(plans().get(p, {}), slug=p) if p and p in plans() else None
+
+
+def limit(a, key):
+    p = plan_of(a)
+    return p.get(key) if p else None
+
+
+def op_plan_list(args, actor):
+    used = {}
+    for u, a in reg()['accounts'].items():
+        if a.get('plan'):
+            used[a['plan']] = used.get(a['plan'], 0) + 1
+    return {k: dict(v, slug=k, used=used.get(k, 0)) for k, v in plans().items()}
+
+
+def op_plan_save(args, actor):
+    slug = s(args, 'slug', RE_SLUG)
+    p = {'name': s(args, 'name', RE_LABEL), 'price': s(args, 'price', re.compile(r'^[^\x00-\x1f<>"\'`\\]{0,60}$'), optional=True) or '',
+         'terminal': bool(args.get('terminal')), 'node': bool(args.get('node', True))}
+    for k, (lo, hi) in PLAN_INT.items():
+        p[k] = i(args, k, lo, hi)
+    allp = load_json(PLANS, {'plans': {}})
+    allp['plans'][slug] = p
+    write_cfg(PLANS, json.dumps(allp, ensure_ascii=False, indent=1), 0o640)
+    for u, a in reg()['accounts'].items():   # re-apply limits to accounts already on this plan
+        if a.get('plan') == slug:
+            apply_limits(u, a)
+    return p
+
+
+def op_plan_delete(args, actor):
+    slug = s(args, 'slug', RE_SLUG)
+    if any(a.get('plan') == slug for a in reg()['accounts'].values()):
+        raise Bad('plan in use')
+    allp = load_json(PLANS, {'plans': {}})
+    allp['plans'].pop(slug, None)
+    write_cfg(PLANS, json.dumps(allp, ensure_ascii=False, indent=1), 0o640)
+    return True
+
+
+SLICE_TMPL = """# OnWebs panel: resource limits for account {user} (plan: {plan})
+[Unit]
+Description=OnWebs account {user}
+Before=slices.target
+
+[Slice]
+{limits}"""
+
+
+def slice_name(u):
+    return 'onwebs-u-%s.slice' % u
+
+
+def apply_limits(u, a):
+    """Write the account's systemd slice (Node apps + terminal share it) and size its PHP pools from the plan."""
+    p = plan_of(a)
+    lim = ''
+    if p:
+        lim = 'MemoryMax=%dM\nMemoryHigh=%dM\nCPUQuota=%d%%\nTasksMax=%d\n' % (p['ram_mb'], int(p['ram_mb'] * .9), p['cpu_pct'], 64 + p['ram_mb'] // 8)
+    path = '/etc/systemd/system/' + slice_name(u)
+    txt = SLICE_TMPL.format(user=u, plan=(p or {}).get('slug', '-'), limits=lim)
+    if not os.path.exists(path) or open(path).read() != txt:
+        write_cfg(path, txt)
+        run(['systemctl', 'daemon-reload'])
+        if lim:
+            run(['systemctl', 'set-property', '--runtime', slice_name(u)] + [x for x in lim.split('\n') if x], check=False)
+    if p and not a.get('system'):
+        children = max(4, min(40, p['ram_mb'] // 64))
+        for ver in PHP_VERSIONS:
+            f = '/etc/php/%s/fpm/pool.d/%s.conf' % (ver, u)
+            if os.path.exists(f):
+                txt = open(f).read()
+                t2 = re.sub(r'^pm\.max_children\s*=.*$', 'pm.max_children = %d' % children, txt, flags=re.M)
+                if t2 != txt:
+                    write_cfg(f, t2)
+                    reload_fpm(ver)
+
+
+def op_acct_set_plan(args, actor):
+    u, a = acct(args)
+    slug = args.get('plan') or ''
+    if slug:
+        s(args, 'plan', RE_SLUG)
+        if slug not in plans():
+            raise Bad('unknown plan')
+        p = plans()[slug]
+        if a.get('volume'):
+            cur = os.path.getsize(a['volume'])
+            if p['disk_gb'] * 1024 ** 3 > cur:
+                op_acct_resize({'user': u, 'quota_gb': p['disk_gb']}, actor)
+    r = reg()
+    if slug:
+        r['accounts'][u]['plan'] = slug
+    else:
+        r['accounts'][u].pop('plan', None)
+    save_reg(r)
+    apply_limits(u, r['accounts'][u])
+    return plan_of(r['accounts'][u])
+
+
+def check_limit(a, key, count):
+    lim = limit(a, key)
+    if lim is not None and count >= lim:
+        raise Bad('plan limit reached: ' + key)
+
+
+# ---------- DNS check (is the customer's domain pointed at this server?) ----------
+def server_ips():
+    ips = set()
+    p = run(['ip', '-o', 'addr', 'show', 'scope', 'global'], check=False)
+    for m in re.finditer(r'inet6?\s+([0-9a-fA-F:.]+)/', p.stdout.decode()):
+        ips.add(m.group(1))
+    return ips
+
+
+def resolve(name):
+    """A records as the world sees them: ask public resolvers directly (the local stub cache can hold stale answers after a move)."""
+    for srv in ('8.8.8.8', '1.1.1.1', '217.218.155.155'):
+        try:
+            p = subprocess.run(['dig', '+short', '+time=2', '+tries=1', 'A', name, '@' + srv], capture_output=True, text=True, timeout=6)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if p.returncode == 0:
+            ips = sorted({x for x in p.stdout.split() if re.fullmatch(r'\d+\.\d+\.\d+\.\d+', x)})
+            return ips
+    try:
+        return sorted({x[4][0] for x in socket.getaddrinfo(name, None, socket.AF_INET, proto=socket.IPPROTO_TCP)})
+    except OSError:
+        return []
+
+
+def op_dns_check(args, actor):
+    u, a = acct(args)
+    mine = server_ips()
+    out = {}
+    for d in a['domains']:
+        n = d['name']
+        r1, r2 = resolve(n), resolve('www.' + n)
+        out[n] = {'a': r1, 'www': r2, 'ok': bool(r1) and all(x in mine for x in r1), 'www_ok': bool(r2) and all(x in mine for x in r2)}
+    return {'domains': out, 'server_ips': sorted(x for x in mine if ':' not in x) or sorted(mine)}
+
+
+# ---------- Node apps ----------
+APP_UNIT = """# OnWebs panel: Node app {domain} (account {user}). Edit from the panel; manual edits are overwritten.
+[Unit]
+Description=OnWebs Node app {domain} ({user})
+After=network-online.target mariadb.service
+Wants=network-online.target
+RequiresMountsFor=/home/{user}
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User={user}
+Group={user}
+Slice={slice}
+WorkingDirectory=/home/{user}/{dir}
+EnvironmentFile={envfile}
+Environment=PATH={node}/bin:/usr/local/bin:/usr/bin:/bin HOME=/home/{user}
+ExecStart={exec}
+Restart=always
+RestartSec=3
+MemoryMax={mem}M
+NoNewPrivileges=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindPaths=/home/{user}
+ReadWritePaths=/home/{user}
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+RestrictSUIDSGID=true
+LockPersonality=true
+StandardOutput=append:/home/{user}/logs/{slug}.log
+StandardError=append:/home/{user}/logs/{slug}.log
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+APP_NGINX = """# {slug} — OnWebs panel Node app {domain} ({user}) -> 127.0.0.1:{port}. HTTP until SSL is issued from the panel.
+server {{
+    listen 80;
+    listen [::]:80;
+    server_name {names};
+    access_log /var/log/nginx/{slug}.access.log;
+    include snippets/onwebs-traffic.conf;
+    error_log  /var/log/nginx/{slug}.error.log warn;
+    client_max_body_size 128m;
+    limit_conn onwebs_conn 80;
+    location ^~ /.well-known/acme-challenge/ {{ root /var/www/letsencrypt; default_type text/plain; }}
+    error_page 502 503 504 /__maintenance.html;
+    location = /__maintenance.html {{ root /var/www/onwebs-maintenance; try_files /index.html =503; internal; add_header Retry-After 120 always; }}
+    location / {{
+        limit_req zone=onwebs_app burst=80 nodelay;
+        proxy_pass http://127.0.0.1:{port};
+        include snippets/onwebs-proxy.conf;
+    }}
+}}
+"""
+
+HELLO_APP = """// Sample app created by the OnWebs panel. Replace with your own code (upload a zip in the file manager), then restart.
+const http = require('http');
+const port = process.env.PORT || 3000;
+http.createServer((req, res) => {
+  res.writeHead(200, {'Content-Type': 'text/html; charset=utf-8'});
+  res.end('<!doctype html><meta charset="utf-8"><h1 style="font-family:sans-serif">{domain}</h1><p>Node ' + process.version + '</p>');
+}).listen(port, '127.0.0.1');
+"""
+
+
+def node_versions():
+    out = {}
+    for r in NODE_ROOTS:
+        if os.path.exists(r + '/bin/node'):
+            p = run([r + '/bin/node', '--version'], check=False)
+            out[r] = p.stdout.decode().strip()
+    return out
+
+
+def app_slug(u, d):
+    return ('ow-app-%s-%s' % (u, re.sub(r'[^a-z0-9]+', '-', d)))[:90].rstrip('-')
+
+
+def used_ports():
+    ports = set()
+    for a in reg()['accounts'].values():
+        for d in a['domains']:
+            if d.get('port'):
+                ports.add(int(d['port']))
+    p = run(['ss', '-ltnH'], check=False)
+    for m in re.finditer(r':(\d+)\s', p.stdout.decode()):
+        ports.add(int(m.group(1)))
+    return ports
+
+
+def app_entry(a, d):
+    x = domain_of(a, d)
+    if x.get('type') != 'node' or not x.get('unit'):
+        raise Bad('not a Node app')
+    return x
+
+
+def unit_props(unit):
+    p = run(['systemctl', 'show', unit, '-p', 'ActiveState,SubState,ActiveEnterTimestamp,NRestarts,MemoryCurrent,MainPID,UnitFileState,EnvironmentFiles,StandardOutput,FragmentPath'], check=False)
+    out = {}
+    for l in p.stdout.decode().splitlines():
+        if '=' in l:
+            k, v = l.split('=', 1)
+            out[k] = v
+    return out
+
+
+def app_files(u, x):
+    """(env file, log file, unit props) of an app, also for apps set up by hand before the panel (onwebs-node@*, *-node)."""
+    pr = unit_props(x['unit'])
+    env = x.get('envfile')
+    if not env:
+        m = re.match(r'^(/\S+)', pr.get('EnvironmentFiles', ''))
+        env = m.group(1) if m else None
+    log = None
+    frag = pr.get('FragmentPath') or ''
+    txt = open(frag).read() if frag and os.path.exists(frag) else ''
+    m = re.search(r'^StandardOutput=append:(\S+)', txt, re.M)
+    if m:
+        log = m.group(1).replace('%i', x['unit'].split('@', 1)[1] if '@' in x['unit'] else '')
+    return env, log, pr
+
+
+def read_env(path):
+    out = []
+    try:
+        for l in open(path, encoding='utf-8'):
+            l = l.rstrip('\n')
+            if l.strip() and not l.lstrip().startswith('#') and '=' in l:
+                k, v = l.split('=', 1)
+                v = v.strip()
+                if len(v) >= 2 and v[0] == v[-1] and v[0] in '"\'':
+                    v = v[1:-1]
+                out.append([k.strip(), v])
+    except OSError:
+        pass
+    return out
+
+
+def env_text(pairs):
+    lines = ['# managed by the OnWebs panel']
+    for k, v in pairs:
+        lines.append('%s="%s"' % (k, v.replace('\\', '\\\\').replace('"', '\\"')))
+    return '\n'.join(lines) + '\n'
+
+
+def tail_file(path, n=200):
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return []
+    with os.fdopen(fd, 'rb') as f:
+        f.seek(0, 2); size = f.tell()
+        f.seek(max(0, size - 128 * 1024))
+        return f.read().decode('utf-8', 'replace').splitlines()[-n:]
+
+
+def write_app_unit(u, x):
+    node = x.get('node') or NODE_ROOTS[0]
+    entry = x.get('entry') or 'app.js'
+    exe = ('%s/bin/npm start' % node) if entry == 'npm start' else ('%s/bin/node -r %s %s' % (node, LISTEN_PORT_CJS, entry))
+    txt = APP_UNIT.format(domain=x['name'], user=u, slice=slice_name(u), dir=x['dir'], envfile=x['envfile'], node=node, exec=exe,
+                          mem=x.get('mem_mb', 512), slug=x['slug'])
+    write_cfg('/etc/systemd/system/%s.service' % x['unit'], txt)
+    run(['systemctl', 'daemon-reload'])
+
+
+def op_app_list(args, actor):
+    u, a = acct(args)
+    out = []
+    for x in a['domains']:
+        if x.get('type') != 'node' or not x.get('unit'):
+            continue
+        env, log, pr = app_files(u, x)
+        cg = cg_read(x['unit'])
+        out.append({'name': x['name'], 'unit': x['unit'], 'port': x.get('port'), 'dir': x.get('dir') or x.get('docroot'),
+                    'entry': x.get('entry'), 'mem_mb': x.get('mem_mb'), 'node': x.get('node'), 'managed': bool(x.get('managed')),
+                    'state': pr.get('ActiveState'), 'sub': pr.get('SubState'), 'since': pr.get('ActiveEnterTimestamp'),
+                    'restarts': pr.get('NRestarts'), 'enabled': pr.get('UnitFileState'), 'mem': cg[1] if cg else None,
+                    'env_editable': bool(env), 'log': bool(log)})
+    return {'apps': out, 'node': node_versions(), 'limit_apps': limit(a, 'apps'), 'limit_ram': limit(a, 'ram_mb'),
+            'node_allowed': (plan_of(a) or {}).get('node', True)}
+
+
+def op_app_get(args, actor):
+    u, a = acct(args)
+    x = app_entry(a, s(args, 'domain', RE_DOMAIN))
+    env, log, pr = app_files(u, x)
+    return {'env': read_env(env) if env else None, 'log': tail_file(log, i(args, 'lines', 20, 1000) if 'lines' in args else 200) if log else
+            run(['journalctl', '-u', x['unit'], '-n', '200', '--no-pager', '-o', 'short-iso'], check=False).stdout.decode('utf-8', 'replace').splitlines()}
+
+
+def op_app_create(args, actor):
+    u, a = acct(args)
+    if a.get('suspended'):
+        raise Bad('account is suspended')
+    p = plan_of(a)
+    if p and not p.get('node', True):
+        raise Bad('plan does not include Node apps')
+    apps = [x for x in a['domains'] if x.get('type') == 'node']
+    check_limit(a, 'apps', len(apps))
+    check_limit(a, 'domains', len(a['domains']))
+    d = s(args, 'domain', RE_DOMAIN)
+    check_new_domain(d)
+    rel = s(args, 'dir', RE_DOCROOT)
+    if '..' in rel.split('/') or rel in ('logs', 'tmp'):
+        raise Bad('invalid docroot')
+    entry = s(args, 'entry', None, 100)
+    if entry != 'npm start' and (not RE_ENTRY.match(entry) or '..' in entry.split('/')):
+        raise Bad('invalid entry')
+    mem = i(args, 'mem_mb', 64, 16384)
+    ram = limit(a, 'ram_mb')
+    if ram is not None:
+        mem = min(mem, ram)
+    node = args.get('node') or NODE_ROOTS[0]
+    if node not in node_versions():
+        raise Bad('invalid node version')
+    taken = used_ports()
+    port = next((pt for pt in range(3100, 4000) if pt not in taken), None)
+    if not port:
+        raise Bad('no free port')
+    slug = app_slug(u, d)
+
+    def mk(home, rel_, entry_, dom):
+        pth = confine(home, rel_)
+        os.makedirs(pth, exist_ok=True)
+        os.makedirs(os.path.join(home, 'logs'), exist_ok=True)
+        if entry_ != 'npm start' and not os.listdir(pth):
+            with open(os.path.join(pth, entry_), 'w', encoding='utf-8') as f:
+                f.write(HELLO_APP.replace('{domain}', dom))
+        return True
+    as_user(u, mk, rel, entry, d)
+    os.makedirs(APPS_ENV, mode=0o700, exist_ok=True)
+    envfile = '%s/%s.env' % (APPS_ENV, slug)
+    write_cfg(envfile, env_text([['NODE_ENV', 'production'], ['PORT', str(port)], ['HOSTNAME', '127.0.0.1']]), 0o600)
+    x = {'name': d, 'type': 'node', 'unit': slug, 'port': port, 'dir': rel, 'entry': entry, 'mem_mb': mem, 'node': node,
+         'envfile': envfile, 'slug': slug, 'managed': True}
+    apply_limits(u, a)
+    write_app_unit(u, x)
+    nf = 'app-%s' % slug[7:]
+    write_cfg('/etc/nginx/sites-available/' + nf, APP_NGINX.format(slug=nf, domain=d, user=u, port=port, names='%s www.%s' % (d, d)))
+    os.symlink('/etc/nginx/sites-available/' + nf, '/etc/nginx/sites-enabled/' + nf)
+    try:
+        reload_web(apache=False)
+    except Bad:
+        os.unlink('/etc/nginx/sites-enabled/' + nf)
+        reload_web(apache=False)
+        raise
+    run(['systemctl', 'enable', '--now', slug + '.service'], check=False)
+    r = reg()
+    r['accounts'][u]['domains'].append(x)
+    r['accounts'][u]['nginx'].append(nf)
+    r['accounts'][u].setdefault('mail_domains', []).append(d)
+    save_reg(r)
+    return x
+
+
+def op_app_action(args, actor):
+    u, a = acct(args)
+    x = app_entry(a, s(args, 'domain', RE_DOMAIN))
+    do = args.get('do')
+    if do not in ('start', 'stop', 'restart'):
+        raise Bad('invalid action')
+    if a.get('suspended') and do != 'stop':
+        raise Bad('account is suspended')
+    run(['systemctl', do, x['unit']], timeout=120)
+    if do == 'start':
+        run(['systemctl', 'enable', x['unit']], check=False)
+    elif do == 'stop':
+        run(['systemctl', 'disable', x['unit']], check=False)
+    time.sleep(1.5)
+    return unit_state(x['unit'])
+
+
+def op_app_env(args, actor):
+    u, a = acct(args)
+    x = app_entry(a, s(args, 'domain', RE_DOMAIN))
+    env, _, _ = app_files(u, x)
+    if not env:
+        raise Bad('this app has no editable env file')
+    pairs = args.get('env')
+    if not isinstance(pairs, list) or len(pairs) > 200:
+        raise Bad('invalid env')
+    keep = {k: v for k, v in read_env(env)}
+    out = []
+    seen = set()
+    for pr in pairs:
+        if not (isinstance(pr, list) and len(pr) == 2 and all(isinstance(z, str) for z in pr)):
+            raise Bad('invalid env')
+        k, v = pr
+        if not RE_ENVKEY.match(k) or len(v) > 4096 or '\n' in v or '\x00' in v:
+            raise Bad('invalid env: ' + k[:40])
+        if k in ('PORT',) or k in seen:
+            continue
+        seen.add(k)
+        out.append([k, v])
+    if 'PORT' in keep:
+        out.insert(0, ['PORT', keep['PORT']])
+    write_cfg(env, env_text(out), 0o600)
+    run(['systemctl', 'restart', x['unit']], check=False)
+    return True
+
+
+def op_app_config(args, actor):
+    u, a = acct(args)
+    d = s(args, 'domain', RE_DOMAIN)
+    x = app_entry(a, d)
+    if not x.get('managed'):
+        raise Bad('app set up by hand: change it on the server')
+    entry = s(args, 'entry', None, 100)
+    if entry != 'npm start' and (not RE_ENTRY.match(entry) or '..' in entry.split('/')):
+        raise Bad('invalid entry')
+    mem = i(args, 'mem_mb', 64, 16384)
+    ram = limit(a, 'ram_mb')
+    if ram is not None:
+        mem = min(mem, ram)
+    node = args.get('node') or x.get('node')
+    if node not in node_versions():
+        raise Bad('invalid node version')
+    r = reg()
+    for y in r['accounts'][u]['domains']:
+        if y['name'] == d:
+            y.update({'entry': entry, 'mem_mb': mem, 'node': node})
+            x = y
+    write_app_unit(u, x)
+    save_reg(r)
+    run(['systemctl', 'restart', x['unit']], check=False)
+    return x
+
+
+def op_app_npm(args, actor):
+    u, a = acct(args)
+    x = app_entry(a, s(args, 'domain', RE_DOMAIN))
+    cmd = args.get('cmd')
+    if cmd not in ('install', 'ci', 'build', 'prune'):
+        raise Bad('invalid command')
+    node = x.get('node') or NODE_ROOTS[0]
+    pw = pwd.getpwnam(u)
+    wd = confine(pw.pw_dir, x.get('dir') or x.get('docroot') or '')
+    if not os.path.exists(os.path.join(wd, 'package.json')):
+        raise Bad('package.json not found in the app folder')
+    argv = {'install': ['install', '--no-audit', '--no-fund'], 'ci': ['ci', '--no-audit', '--no-fund'],
+            'build': ['run', 'build'], 'prune': ['prune', '--omit=dev']}[cmd]
+    sl = slice_name(u)
+    full = ['systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--slice=' + sl, '-p', 'User=' + u, '-p', 'Group=' + u,
+            '-p', 'WorkingDirectory=' + wd, '-p', 'NoNewPrivileges=true', '-p', 'RuntimeMaxSec=900',
+            '--setenv=HOME=' + pw.pw_dir, '--setenv=PATH=%s/bin:/usr/local/bin:/usr/bin:/bin' % node,
+            '--setenv=npm_config_cache=%s/.npm' % pw.pw_dir, node + '/bin/npm'] + argv
+    p = run(full, check=False, timeout=960, input=b'')
+    out = (p.stdout + p.stderr).decode('utf-8', 'replace').splitlines()[-120:]
+    return {'code': p.returncode, 'out': out}
+
+
+def op_app_delete(args, actor):
+    u, a = acct(args)
+    d = s(args, 'domain', RE_DOMAIN)
+    x = app_entry(a, d)
+    if args.get('confirm') != d:
+        raise Bad('confirmation does not match')
+    if not x.get('managed'):
+        raise Bad('app set up by hand: change it on the server')
+    run(['systemctl', 'disable', '--now', x['unit']], check=False)
+    for p in ('/etc/systemd/system/%s.service' % x['unit'], x.get('envfile')):
+        if p and os.path.exists(p):
+            backup_cfg(p); os.unlink(p)
+    nf = 'app-%s' % x['slug'][7:]
+    for p in ('/etc/nginx/sites-enabled/' + nf, '/etc/nginx/sites-available/' + nf):
+        if os.path.islink(p):
+            os.unlink(p)
+        elif os.path.exists(p):
+            backup_cfg(p); os.unlink(p)
+    run(['systemctl', 'daemon-reload'])
+    reload_web(apache=False)
+    r = reg()
+    acc = r['accounts'][u]
+    acc['domains'] = [y for y in acc['domains'] if y['name'] != d]
+    acc['nginx'] = [y for y in acc['nginx'] if y != nf]
+    save_reg(r)
+    return True
+
+
+# ---------- caches ----------
+CACHE_DIRS = [('wp-content/cache', 'کش وردپرس'), ('wp-content/litespeed', 'کش LiteSpeed'), ('wp-content/et-cache', 'کش Divi'),
+              ('storage/framework/cache/data', 'کش لاراول'), ('storage/framework/views', 'ویوهای کامپایل‌شده‌ی لاراول'),
+              ('var/cache', 'کش Symfony'), ('.next/cache', 'کش Next.js'), ('node_modules/.cache', 'کش ابزارهای Node')]
+
+
+def _cache_scan(home, roots):
+    out = []
+    for dom, rel in roots:
+        base = confine(home, rel)
+        for sub, label in CACHE_DIRS:
+            p = os.path.join(base, sub)
+            if os.path.isdir(p) and not os.path.islink(p):
+                size = 0; n = 0
+                for dp, dn, fn in os.walk(p):
+                    for f in fn:
+                        try:
+                            size += os.lstat(os.path.join(dp, f)).st_size; n += 1
+                        except OSError:
+                            pass
+                    if n > 200000:
+                        break
+                out.append({'domain': dom, 'path': os.path.relpath(p, home), 'label': label, 'size': size, 'files': n})
+    return out
+
+
+def _cache_clear(home, rels):
+    done = 0
+    for rel in rels:
+        p = confine(home, rel)
+        if not any(rel.endswith('/' + sub) or rel == sub for sub, _ in CACHE_DIRS):
+            raise Bad('not a cache folder')
+        for e in os.listdir(p):
+            q = os.path.join(p, e)
+            if os.path.islink(q) or os.path.isfile(q):
+                os.unlink(q)
+            elif os.path.isdir(q):
+                shutil.rmtree(q)
+            done += 1
+    return done
+
+
+def cache_roots(a):
+    out = []
+    for d in a['domains']:
+        rel = d.get('dir') or d.get('docroot')
+        if rel:
+            out.append((d['name'], rel))
+    return out
+
+
+def op_cache_list(args, actor):
+    u, a = acct(args)
+    vers = sorted({php_socket(d['name'])[1] for d in a['domains'] if d.get('type') == 'php'} - {None})
+    return {'dirs': as_user(u, _cache_scan, cache_roots(a)), 'php': vers}
+
+
+def op_cache_clear(args, actor):
+    u, a = acct(args)
+    paths = args.get('paths')
+    if not isinstance(paths, list) or not paths or len(paths) > 50 or not all(isinstance(p, str) for p in paths):
+        raise Bad('invalid path')
+    allowed = {x['path'] for x in as_user(u, _cache_scan, cache_roots(a))}
+    if any(p not in allowed for p in paths):
+        raise Bad('not a cache folder')
+    return as_user(u, _cache_clear, paths)
+
+
+OPCACHE_LAST = {}
+
+
+def op_cache_opcache(args, actor):
+    """Graceful php-fpm reload = fresh OPcache for that PHP version (OPcache is per php-fpm master)."""
+    u, a = acct(args)
+    ver = s(args, 'php', None)
+    if ver not in PHP_VERSIONS:
+        raise Bad('invalid php')
+    if not any(php_socket(d['name'])[1] == ver for d in a['domains'] if d.get('type') == 'php') and not args.get('owner'):
+        raise Bad('no site of this account uses that PHP version')
+    if time.time() - OPCACHE_LAST.get(ver, 0) < 60:
+        raise Bad('just cleared, try again in a minute')
+    OPCACHE_LAST[ver] = time.time()
+    reload_fpm(ver)
+    return True
+
+
+# ---------- terminal (tickets consumed by onwebs-termd) ----------
+def op_term_ticket(args, actor):
+    u, a = acct(args)
+    ip = s(args, 'ip', RE_IP)
+    if a.get('suspended'):
+        raise Bad('account is suspended')
+    if args.get('by') != 'owner':
+        p = plan_of(a)
+        if not p or not p.get('terminal'):
+            raise Bad('plan does not include terminal')
+    apply_limits(u, a)
+    os.makedirs(TERM_DIR, mode=0o700, exist_ok=True)
+    now_ = time.time()
+    for f in os.listdir(TERM_DIR):
+        try:
+            if json.load(open(os.path.join(TERM_DIR, f)))['exp'] < now_:
+                os.unlink(os.path.join(TERM_DIR, f))
+        except Exception:
+            pass
+    t = secrets.token_urlsafe(32)
+    h = hashlib.sha256(t.encode()).hexdigest()
+    fd = os.open(os.path.join(TERM_DIR, h), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'w') as f:
+        json.dump({'user': u, 'ip': ip, 'exp': now_ + 60, 'actor': actor}, f)
+    return t
+
+
+def op_term_sessions(args, actor):
+    """Recent terminal sessions (owner view)."""
+    d = '/var/log/onwebs-panel/term'
+    out = []
+    if os.path.isdir(d):
+        for f in sorted(os.listdir(d), reverse=True)[:60]:
+            if f.endswith('.log'):
+                out.append({'file': f, 'size': os.path.getsize(os.path.join(d, f))})
+    return out
+
+# ---------- Trash (two-step delete, like cPanel): files go to ~/.trash, domains are switched off and parked ----------
+TRASH = '.trash'
+TRASH_DAYS = 30
+
+
+def _trash_put(home, rels, t):
+    tdir = os.path.join(os.path.realpath(home), TRASH)
+    os.makedirs(tdir, mode=0o700, exist_ok=True)
+    n = 0
+    for rel in rels:
+        p = confine(home, rel, follow=False)
+        rp = os.path.realpath(home)
+        if p == rp:
+            raise Bad('cannot delete home')
+        if p == tdir or p.startswith(tdir + '/'):
+            raise Bad('already in trash')
+        tid = '%d-%s' % (int(t), secrets.token_hex(4))
+        os.makedirs(os.path.join(tdir, tid), mode=0o700)
+        os.rename(p, os.path.join(tdir, tid, os.path.basename(p)))
+        with open(os.path.join(tdir, tid + '.json'), 'w', encoding='utf-8') as f:
+            json.dump({'orig': os.path.relpath(p, rp), 't': int(t), 'name': os.path.basename(p)}, f, ensure_ascii=False)
+        n += 1
+    return n
+
+
+def _trash_list(home):
+    tdir = os.path.join(os.path.realpath(home), TRASH)
+    out = []
+    if not os.path.isdir(tdir):
+        return out
+    for f in os.listdir(tdir):
+        if not f.endswith('.json'):
+            continue
+        tid = f[:-5]
+        try:
+            m = json.load(open(os.path.join(tdir, f), encoding='utf-8'))
+        except (OSError, ValueError):
+            continue
+        p = os.path.join(tdir, tid, m.get('name', ''))
+        size = 0; isdir = os.path.isdir(p) and not os.path.islink(p)
+        if isdir:
+            for dp, dn, fn in os.walk(p):
+                for x in fn:
+                    try:
+                        size += os.lstat(os.path.join(dp, x)).st_size
+                    except OSError:
+                        pass
+        else:
+            try:
+                size = os.lstat(p).st_size
+            except OSError:
+                continue
+        out.append({'id': tid, 'orig': m.get('orig'), 't': m.get('t'), 'dir': isdir, 'size': size})
+    out.sort(key=lambda x: -x['t'])
+    return out
+
+
+RE_TID = re.compile(r'^\d{9,11}-[0-9a-f]{8}$')
+
+
+def _trash_restore(home, tids):
+    tdir = os.path.join(os.path.realpath(home), TRASH)
+    out = []
+    for tid in tids:
+        if not RE_TID.match(tid):
+            raise Bad('invalid item')
+        m = json.load(open(os.path.join(tdir, tid + '.json'), encoding='utf-8'))
+        src = os.path.join(tdir, tid, m['name'])
+        dst = confine(home, m['orig'], follow=False)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        if os.path.lexists(dst):
+            dst = dst + '.restored-' + time.strftime('%Y%m%d%H%M%S')
+        os.rename(src, dst)
+        os.rmdir(os.path.join(tdir, tid))
+        os.unlink(os.path.join(tdir, tid + '.json'))
+        out.append(os.path.relpath(dst, os.path.realpath(home)))
+    return out
+
+
+def _trash_purge(home, tids, older_than=None):
+    tdir = os.path.join(os.path.realpath(home), TRASH)
+    if not os.path.isdir(tdir):
+        return 0
+    if tids == '*':
+        tids = [f[:-5] for f in os.listdir(tdir) if f.endswith('.json')]
+    n = 0
+    for tid in tids:
+        if not RE_TID.match(tid):
+            raise Bad('invalid item')
+        if older_than and int(tid.split('-')[0]) > older_than:
+            continue
+        d = os.path.join(tdir, tid)
+        if os.path.isdir(d):
+            shutil.rmtree(d)
+        try:
+            os.unlink(d + '.json')
+        except FileNotFoundError:
+            pass
+        n += 1
+    return n
+
+
+def tids_arg(args):
+    v = args.get('ids')
+    if v == '*':
+        return '*'
+    if not isinstance(v, list) or not v or len(v) > 500 or not all(isinstance(x, str) and RE_TID.match(x) for x in v):
+        raise Bad('invalid item')
+    return v
+
+
+def op_trash_list(args, actor):
+    u, a = acct(args)
+    return {'files': as_user(u, _trash_list), 'domains': a.get('trash_domains', []), 'days': TRASH_DAYS}
+
+
+def op_trash_restore(args, actor):
+    u, a = acct(args)
+    return as_user(u, _trash_restore, tids_arg(args))
+
+
+def op_trash_purge(args, actor):
+    u, a = acct(args)
+    return as_user(u, _trash_purge, tids_arg(args))
+
+
+def trash_autopurge():
+    """Hourly from the collector: files older than TRASH_DAYS leave the trash for good."""
+    cut = int(time.time()) - TRASH_DAYS * 86400
+    for u in reg()['accounts']:
+        try:
+            if os.path.isdir('/home/%s/%s' % (u, TRASH)):
+                as_user(u, _trash_purge, '*', cut)
+        except Exception:
+            pass
+
+
+# ----- domains -----
+def nginx_files_for(d):
+    """[(file in sites-available, set of all names in it)] for enabled nginx files that serve d."""
+    out = []
+    for f in sorted(os.listdir('/etc/nginx/sites-enabled')):
+        p = os.path.join('/etc/nginx/sites-enabled', f)
+        try:
+            txt = open(p, encoding='utf-8').read()
+        except OSError:
+            continue
+        names = set()
+        for m in re.finditer(r'server_name\s+([^;]+);', txt):
+            names.update(m.group(1).split())
+        if d in names or ('www.' + d) in names:
+            out.append((f, os.path.realpath(p), names))
+    return out
+
+
+def op_domain_trash(args, actor):
+    """Step 1 of deleting a domain: the site stops being served (nginx/Apache/Node unit off); files and settings stay."""
+    u, a = acct(args)
+    d = s(args, 'domain', RE_DOMAIN)
+    x = domain_of(a, d)
+    rm = {d, 'www.' + d}
+    changes = []
+    try:
+        for f, real, names in nginx_files_for(d):
+            if not (names - rm):
+                backup_cfg(real)
+                os.unlink('/etc/nginx/sites-enabled/' + f)
+                changes.append({'kind': 'nginx_off', 'file': f, 'real': real})
+            else:
+                txt = open(real, encoding='utf-8').read()
+                anchors = []
+
+                def strip(m):
+                    toks = m.group(1).split()
+                    keep = [t for t in toks if t not in rm]
+                    if len(keep) != len(toks):
+                        anchors.append(keep[0])
+                    return 'server_name ' + ' '.join(keep) + ';'
+                t2 = re.sub(r'server_name\s+([^;]+);', strip, txt)
+                write_cfg(real, t2)
+                changes.append({'kind': 'nginx_names', 'real': real, 'anchors': anchors, 'names': sorted(n for n in rm if n in names)})
+        if os.path.exists('/etc/apache2/sites-enabled/%s.conf' % d):
+            run(['a2dissite', '-q', d])
+            changes.append({'kind': 'apache'})
+        reload_web()
+    except Exception:
+        _domain_undo(changes)
+        raise
+    if x.get('unit'):
+        run(['systemctl', 'disable', '--now', x['unit']], check=False)
+    r = reg()
+    acc = r['accounts'][u]
+    acc['domains'] = [y for y in acc['domains'] if y['name'] != d]
+    acc.setdefault('trash_domains', []).append({'domain': x, 't': int(time.time()), 'changes': changes, 'by': actor})
+    save_reg(r)
+    return True
+
+
+def _domain_undo(changes):
+    for ch in reversed(changes):
+        try:
+            if ch['kind'] == 'nginx_off':
+                if not os.path.lexists('/etc/nginx/sites-enabled/' + ch['file']):
+                    os.symlink(ch['real'], '/etc/nginx/sites-enabled/' + ch['file'])
+            elif ch['kind'] == 'nginx_names':
+                txt = open(ch['real'], encoding='utf-8').read()
+                anchors = list(ch['anchors'])
+
+                def add(m):
+                    toks = m.group(1).split()
+                    if anchors and anchors[0] in toks and not set(ch['names']) & set(toks):
+                        anchors.pop(0)
+                        toks += ch['names']
+                    return 'server_name ' + ' '.join(toks) + ';'
+                write_cfg(ch['real'], re.sub(r'server_name\s+([^;]+);', add, txt))
+            elif ch['kind'] == 'apache':
+                pass
+        except Exception:
+            pass
+    if any(ch['kind'] == 'apache' for ch in changes):
+        pass
+
+
+def op_domain_restore(args, actor):
+    u, a = acct(args)
+    d = s(args, 'domain', RE_DOMAIN)
+    items = [t for t in a.get('trash_domains', []) if t['domain']['name'] == d]
+    if not items:
+        raise Bad('not found')
+    it = items[-1]
+    if d in all_server_names() or ('www.' + d) in all_server_names():
+        raise Bad('domain already served on this server')
+    for b in reg()['accounts'].values():
+        if any(y['name'] == d for y in b['domains']):
+            raise Bad('domain already belongs to an account')
+    _domain_undo(it['changes'])
+    if any(ch['kind'] == 'apache' for ch in it['changes']):
+        run(['a2ensite', '-q', d], check=False)
+    reload_web()
+    x = it['domain']
+    if x.get('unit'):
+        run(['systemctl', 'enable', '--now', x['unit']], check=False)
+    r = reg()
+    acc = r['accounts'][u]
+    acc['domains'].append(x)
+    acc['trash_domains'] = [t for t in acc.get('trash_domains', []) if t is not None and t['domain']['name'] != d]
+    save_reg(r)
+    return True
+
+
+def op_domain_purge(args, actor):
+    """Step 2: forget the domain for good. Its folder goes to the file trash (still restorable for TRASH_DAYS) unless keep_files."""
+    u, a = acct(args)
+    d = s(args, 'domain', RE_DOMAIN)
+    if args.get('confirm') != d:
+        raise Bad('confirmation does not match')
+    items = [t for t in a.get('trash_domains', []) if t['domain']['name'] == d]
+    if not items:
+        raise Bad('not found')
+    x = items[-1]['domain']
+    for ch in items[-1]['changes']:
+        if ch['kind'] == 'nginx_off' and ch['file'].startswith('app-'):
+            if os.path.exists(ch['real']):
+                backup_cfg(ch['real']); os.unlink(ch['real'])
+    ap = '/etc/apache2/sites-available/%s.conf' % d
+    if os.path.exists(ap) and not os.path.exists('/etc/apache2/sites-enabled/%s.conf' % d):
+        backup_cfg(ap); os.unlink(ap)
+    if x.get('managed'):
+        for p in ('/etc/systemd/system/%s.service' % x['unit'], x.get('envfile')):
+            if p and os.path.exists(p):
+                backup_cfg(p); os.unlink(p)
+        run(['systemctl', 'daemon-reload'], check=False)
+    moved = 0
+    folder = x.get('dir') or x.get('docroot')
+    if folder and not args.get('keep_files') and folder not in ('public_html',):
+        others = {y.get('dir') or y.get('docroot') for y in a['domains']}
+        if folder not in others:
+            try:
+                moved = as_user(u, _trash_put, [folder], time.time())
+            except Bad:
+                moved = 0
+    r = reg()
+    acc = r['accounts'][u]
+    acc['trash_domains'] = [t for t in acc.get('trash_domains', []) if t['domain']['name'] != d]
+    acc['nginx'] = [f for f in acc.get('nginx', []) if not (f.startswith('app-') and any(ch.get('file') == f for ch in items[-1]['changes']))]
+    if d in acc.get('mail_domains', []) and not args.get('keep_mail', True):
+        acc['mail_domains'].remove(d)
+    save_reg(r)
+    return {'folder_to_trash': bool(moved)}
+
+
+def op_url_list(args, actor):
+    """Everything served, for the URL manager: every domain of every account (or one account) with type, folder, state, SSL, DNS."""
+    accts = reg()['accounts']
+    only = args.get('user')
+    if only:
+        acct(args)
+    mine = server_ips()
+    out = []
+    c = None
+    try:
+        c = mdb()
+        today = time.strftime('%Y-%m-%d')
+        pv = {h: (p, u_) for h, p, u_ in c.execute('SELECT host, pv, uv FROM day WHERE day=?', (today,))}
+    except Exception:
+        pv = {}
+    finally:
+        if c:
+            c.close()
+    for u, a in sorted(accts.items()):
+        if only and u != only:
+            continue
+        for x in a['domains']:
+            d = x['name']
+            ips = resolve(d)
+            row = {'acct': u, 'label': a.get('label') or u, 'system': bool(a.get('system')), 'domain': d, 'type': x.get('type'),
+                   'folder': x.get('dir') or x.get('docroot'), 'unit': x.get('unit'), 'port': x.get('port'), 'managed': bool(x.get('managed')),
+                   'ssl': cert_info(d), 'dns': ips, 'dns_ok': bool(ips) and all(ip in mine for ip in ips),
+                   'today': pv.get(d), 'suspended': bool(a.get('suspended')),
+                   'main': a['domains'][0]['name'] == d and not a.get('system')}
+            if x.get('type') == 'php':
+                row['php'] = php_socket(d)[1]
+            if x.get('unit'):
+                row['state'] = unit_state(x['unit'])
+            out.append(row)
+        for t in a.get('trash_domains', []):
+            out.append({'acct': u, 'label': a.get('label') or u, 'domain': t['domain']['name'], 'type': t['domain'].get('type'),
+                        'folder': t['domain'].get('dir') or t['domain'].get('docroot'), 'trashed': t['t']})
+    return out
+
+
 OPS = {
     'audit.tail': op_audit_tail,
     'sys.health': op_sys_health, 'svc.restart': op_svc_restart,
@@ -1524,9 +3074,20 @@ OPS = {
     'logs.list': op_logs_list, 'logs.read': op_logs_read,
     'backup.list': op_backup_list, 'backup.all': op_backup_all, 'backup.fetch': op_backup_fetch,
     'mail.list': op_mail_list, 'qr.svg': op_qr_svg, 'f2b.status': op_f2b_status, 'f2b.unban': op_f2b_unban,
+    'metrics.sys': op_metrics_sys, 'metrics.acct': op_metrics_acct, 'metrics.spark': op_metrics_spark,
+    'plan.list': op_plan_list, 'plan.save': op_plan_save, 'plan.delete': op_plan_delete, 'acct.set_plan': op_acct_set_plan,
+    'dns.check': op_dns_check,
+    'app.list': op_app_list, 'app.get': op_app_get, 'app.create': op_app_create, 'app.action': op_app_action, 'app.env': op_app_env,
+    'app.config': op_app_config, 'app.npm': op_app_npm, 'app.delete': op_app_delete,
+    'cache.list': op_cache_list, 'cache.clear': op_cache_clear, 'cache.opcache': op_cache_opcache,
+    'term.ticket': op_term_ticket, 'term.sessions': op_term_sessions,
+    'trash.list': op_trash_list, 'trash.restore': op_trash_restore, 'trash.purge': op_trash_purge,
+    'domain.trash': op_domain_trash, 'domain.restore': op_domain_restore, 'domain.purge': op_domain_purge, 'url.list': op_url_list,
 }
 READONLY = {'audit.tail', 'sys.health', 'acct.list', 'acct.get', 'db.list', 'fs.list', 'fs.read', 'cron.get', 'logs.list', 'logs.read',
-            'backup.list', 'backup.all', 'mail.list', 'qr.svg', 'f2b.status'}
+            'backup.list', 'backup.all', 'mail.list', 'qr.svg', 'f2b.status', 'metrics.sys', 'metrics.acct', 'metrics.spark',
+            'plan.list', 'dns.check', 'app.list', 'app.get', 'cache.list', 'term.sessions', 'trash.list', 'url.list'}
+NOLOCK = {'app.npm', 'cache.clear', 'trash.purge'}   # long-running, touch only the account's own files: don't block other ops
 
 
 def handle(conn):
@@ -1557,7 +3118,7 @@ def handle(conn):
         return
     conn.settimeout(None)
     try:
-        if op in READONLY:
+        if op in READONLY or op in NOLOCK:
             data = OPS[op](args, actor)
         else:
             with LOCK:
@@ -1591,6 +3152,10 @@ def serve(sock):
 
 
 def main():
+    if len(sys.argv) > 1 and sys.argv[1] == 'collect':
+        os.umask(0o077)
+        collect()
+        return
     os.umask(0o027)
     for d in (XFER, os.path.dirname(AUDIT), ROLLBACK):
         os.makedirs(d, exist_ok=True)

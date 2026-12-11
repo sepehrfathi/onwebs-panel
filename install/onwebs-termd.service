@@ -1,0 +1,13 @@
+[Unit]
+Description=OnWebs Panel web terminal (shells run as the hosting account's own user, never root)
+After=network.target onwebs-paneld.socket
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/lib/onwebs-panel/onwebs-termd.py
+Restart=on-failure
+RestartSec=2
+UMask=0077
+
+[Install]
+WantedBy=multi-user.target

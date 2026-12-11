@@ -5,11 +5,12 @@ declare(strict_types=1);
 function owner_dashboard(): never {
     $health = helper('sys.health');
     $accounts = helper('acct.list');
-    render('owner_dashboard', ['title' => 'داشبورد', 'nav' => 'home', 'health' => $health, 'accounts' => $accounts]);
+    try { $spark = helper('metrics.spark'); } catch (HelperError) { $spark = null; }
+    render('owner_dashboard', ['title' => 'داشبورد', 'nav' => 'home', 'health' => $health, 'accounts' => $accounts, 'spark' => $spark]);
 }
 
 function owner_new_account(): never {
-    render('owner_new_account', ['title' => 'ساخت اکانت جدید', 'nav' => 'new', 'health' => helper('sys.health')]);
+    render('owner_new_account', ['title' => 'ساخت اکانت جدید', 'nav' => 'new', 'health' => helper('sys.health'), 'plans' => helper('plan.list')]);
 }
 
 function owner_create_account(): never {
@@ -19,6 +20,7 @@ function owner_create_account(): never {
         'domain' => mb_strtolower(preg_replace('#^(https?://)?(www\.)?#', '', post('domain'))),
         'quota_gb' => (int)fa_to_en(post('quota_gb', '5')),
         'php' => post('php', '8.3'),
+        'plan' => post('plan'),
     ];
     helper('acct.create', $args);
     activity('ساخت اکانت ' . $args['user'] . ' برای ' . $args['domain'], $args['user']);
@@ -39,6 +41,7 @@ function owner_account(string $acct): never {
     $st = db()->prepare("SELECT id,username,name,last_login,disabled,totp_enabled FROM users WHERE role='client' AND account=?");
     $st->execute([$acct]);
     render('owner_account', ['title' => $a['label'] ?? $acct, 'nav' => 'acct', 'acct' => $acct, 'a' => $a, 'logins' => $st->fetchAll(),
+        'plans' => helper('plan.list'), 'dns' => helper('dns.check', ['user' => $acct]),
         'base' => '/account/' . $acct, 'tab' => 'home']);
 }
 
@@ -66,6 +69,11 @@ function owner_account_post(string $acct): never {
             activity('حذف (terminate) اکانت', $acct);
             flash('ok', 'اکانت ' . $acct . ' حذف شد. دیسک و آخرین دیتابیس‌ها در ‎/var/lib/volumes/deleted‎ نگه داشته شد.');
             redirect('/');
+        case 'plan':
+            $p = helper('acct.set_plan', ['user' => $acct, 'plan' => post('plan')]);
+            activity('تغییر پکیج به ' . (post('plan') ?: 'بدون پکیج'), $acct);
+            flash('ok', $p ? 'پکیج «' . $p['name'] . '» اعمال شد (دیسک، رم، CPU و سقف‌ها).' : 'پکیج برداشته شد؛ اکانت محدودیت پکیجی ندارد.');
+            break;
         case 'label':
             helper('acct.label', ['user' => $acct, 'label' => post('label')]);
             flash('ok', 'نام نمایشی ذخیره شد.');

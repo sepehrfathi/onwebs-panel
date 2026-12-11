@@ -18,6 +18,18 @@ Owner panel on one hostname, client panel on another; every privileged action go
 **Owner:** accounts with disk usage, service health, isolated accounts (own Linux user, quota'd loop volume, own PHP-FPM pool), resize, per-domain PHP version, certbot SSL, addon domains, suspend, non-destructive delete, panel users, backups, security center, branding.
 **Client:** file manager jailed to the home, databases/users with import/export, email (via the mail API), cron as the site user, logs, backup download.
 
+### نسخه‌ی ۱.۱ / Version 1.1
+- **گزارش‌ها و پیش‌بینی:** نمودار CPU، رم، شبکه، دیسک و بار سیستم (۲۴ ساعت تا یک سال، هر دقیقه)، مصرف هر اکانت و هر سرویس، پیش‌بینی پر شدن دیسک و جمع‌بندی «آیا سرور کافی است؟».
+- **بازدید هر دامنه:** بازدید صفحه، بازدیدکننده‌ی یکتا، ترافیک، خطاها، صفحه‌های پربازدید، ارجاع‌دهنده‌ها، مرورگرها و ۴۰۴ها (از لاگ nginx، بدون اسکریپت ردیاب).
+- **پکیج‌های میزبانی:** دیسک، رم، CPU، تعداد دامنه/دیتابیس/ایمیل/اپ Node، ترافیک و ترمینال؛ سقف‌ها با systemd slice و در خود پنل اعمال می‌شوند.
+- **URL Manager:** همه‌ی دامنه‌ها، سایت‌ها و سرویس‌ها در یک جدول با وضعیت DNS و SSL و کارهای سریع.
+- **سطل زباله:** حذف فایل و دامنه دومرحله‌ای است؛ اول به سطل زباله، بعد حذف همیشگی (پاک‌سازی خودکار بعد از ۳۰ روز).
+- **اپ‌های Node.js:** ساخت سرویس Node با دامنه، پورت خودکار، env، لاگ، npm و ری‌استارت؛ با کاربر خود اکانت و سقف رم پکیج.
+- **مدیریت کش:** پاک کردن کش وردپرس/Laravel/Next.js و تازه کردن OPcache.
+- **ترمینال وب:** با کاربر خود اکانت (هرگز root)، فقط بعد از کد دومرحله‌ای تازه، بلیت یک‌بارمصرف، بسته شدن بعد از بیکاری و ثبت کامل جلسه.
+
+**v1.1 (English):** usage charts and capacity forecast; per-domain visit analytics from nginx logs; hosting plans enforced with systemd slices; URL Manager; two-step delete with Trash; Node.js apps as hardened systemd units; cache management; web terminal (xterm.js, runs as the account user behind a fresh TOTP code, one-time ticket, idle timeout, recorded).
+
 ## امنیت / Security model
 - The PHP app runs as its own unprivileged user in its own PHP-FPM pool (`open_basedir`, `exec`-family disabled, no URL fopen). It never runs as root.
 - Privileged work goes to `helper/paneld.py` over a Unix socket (systemd socket activation, `SO_PEERCRED` check). Strict allowlist of operations, regex validation of every argument, a global lock, audit log with secrets redacted, and every config file is copied to `/root/rollback/panel/<time>/` before it is changed.
@@ -56,7 +68,7 @@ Root CLI: `sudo onwebs-panelctl <op> '<json args>'` calls the helper directly; `
 - Email tab: put the mail API token at `/etc/onwebs-mail/api/onwebs-panel.token` (root:onwebs-panel 0640). Each client call is scoped to that account's `mail_domains`.
 
 ## تست / Tests
-`tests/e2e.py` is a full end-to-end test (about 100 checks: login, 2FA, CSRF, account lifecycle, isolation and escape attempts, files, databases, cron, email, rate limits). It creates a throwaway account and cleans up after itself. Run it as root on the server after copying `tests/e2e.local.example.json` to `tests/e2e.local.json` and filling in an existing account to test isolation against:
+`tests/e2e.py` is a full end-to-end test (about 150 checks: login, 2FA, CSRF, account lifecycle, isolation and escape attempts, files, trash, URL manager, plans and limits, Node apps, caches, reports, web terminal, databases, cron, email, rate limits). It creates a throwaway account and cleans up after itself. Run it as root on the server after copying `tests/e2e.local.example.json` to `tests/e2e.local.json` and filling in an existing account to test isolation against:
 ```bash
 sudo python3 -I tests/e2e.py
 ```

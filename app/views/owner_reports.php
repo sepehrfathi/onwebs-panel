@@ -1,0 +1,71 @@
+<?php
+$sys = $m['sys']; $b = (int)$m['bucket']; $span = ['24h' => 86400, '7d' => 604800, '30d' => 2592000, '365d' => 31536000][$range];
+$memTotal = 0; foreach ($sys as $r) $memTotal = max($memTotal, (int)$r[4]);
+$diskTotal = 0; foreach ($sys as $r) $diskTotal = max($diskTotal, (int)$r[7]);
+$cpuMax = []; foreach ($m['cpu_max'] as $r) $cpuMax[$r[0]] = $r[1];
+$cpuRows = array_map(fn($r) => [$r[0], $r[1], $cpuMax[$r[0]] ?? null], $sys);
+?>
+<div class="row between"><?= range_tabs('/reports', $range) ?><span class="muted small">هر دقیقه اندازه‌گیری می‌شود · نشانگر را روی نمودار نگه دارید تا عدد دقیق را ببینید</span></div>
+
+<div class="card">
+  <h2>آیا سرور کافی است؟ — پیش‌بینی و ظرفیت</h2>
+  <ul class="verdict"><?php foreach ($verdict as [$lvl, $txt]): ?><li class="<?= h($lvl) ?>"><?= h($txt) ?></li><?php endforeach; ?>
+  <?php if (!$verdict): ?><li class="warn">هنوز داده‌ای برای ارزیابی نیست.</li><?php endif; ?></ul>
+</div>
+
+<div class="grid2 charts">
+  <div class="card"><h2>پردازنده</h2><?= chart_svg($cpuRows, [['col' => 1, 'label' => 'میانگین', 'cls' => 1, 'area' => true], ['col' => 2, 'label' => 'بیشینه', 'cls' => 2]], ['kind' => 'pct', 'max' => 100, 'bucket' => $b, 'span' => $span]) ?></div>
+  <div class="card"><h2>حافظه (رم)</h2><?= chart_svg($sys, [['col' => 3, 'label' => 'مصرف رم', 'cls' => 1, 'area' => true], ['col' => 5, 'label' => 'سواپ', 'cls' => 4]], ['kind' => 'bytes', 'max' => $memTotal ?: null, 'bucket' => $b, 'span' => $span]) ?></div>
+  <div class="card"><h2>شبکه</h2><?= chart_svg($sys, [['col' => 9, 'label' => 'ارسال', 'cls' => 1, 'area' => true], ['col' => 8, 'label' => 'دریافت', 'cls' => 3]], ['kind' => 'rate', 'bucket' => $b, 'span' => $span]) ?></div>
+  <div class="card"><h2>بازدید همه‌ی سایت‌ها</h2><?= chart_svg($m['web'], [['col' => 3, 'label' => 'بازدید صفحه', 'cls' => 1, 'area' => true], ['col' => 1, 'label' => 'درخواست‌ها', 'cls' => 2], ['col' => 4, 'label' => 'خطای ۵xx', 'cls' => 4]], ['kind' => 'count', 'bucket' => $b, 'span' => $span]) ?></div>
+  <div class="card"><h2>فضای دیسک</h2><?= chart_svg($sys, [['col' => 6, 'label' => 'فضای مصرفی', 'cls' => 1, 'area' => true]], ['kind' => 'bytes', 'max' => $diskTotal ?: null, 'bucket' => $b, 'span' => $span]) ?></div>
+  <div class="card"><h2>خواندن و نوشتن دیسک</h2><?= chart_svg($sys, [['col' => 10, 'label' => 'خواندن', 'cls' => 3, 'area' => true], ['col' => 11, 'label' => 'نوشتن', 'cls' => 2]], ['kind' => 'rate', 'bucket' => $b, 'span' => $span]) ?></div>
+  <div class="card"><h2>بار سیستم (load)</h2><?= chart_svg($sys, [['col' => 2, 'label' => 'load ۱ دقیقه', 'cls' => 1, 'area' => true]], ['kind' => 'load', 'bucket' => $b, 'span' => $span]) ?>
+    <p class="muted small">تا عدد <?= fa($m['cpus']) ?> (تعداد هسته‌ها) عادی است.</p></div>
+</div>
+
+<div class="card">
+  <h2>مصرف هر اکانت</h2>
+  <div class="table-wrap"><table>
+    <thead><tr><th>اکانت</th><th>پکیج</th><th>CPU الان / میانگین</th><th>رم الان / میانگین</th><th>دیسک</th><th>بازدید</th><th>ترافیک</th><th></th></tr></thead>
+    <tbody><?php foreach ($accounts as $u => $a): $x = $m['accts'][$u] ?? []; ?>
+      <tr><td><a href="/account/<?= h($u) ?>"><strong><?= h($a['label'] ?? $u) ?></strong></a><div class="muted small ltr"><?= h($u) ?></div></td>
+        <td><?= !empty($a['plan_info']) ? h($a['plan_info']['name']) : '<span class="muted">—</span>' ?></td>
+        <td><?= fmt_val($x['cpu'] ?? null, 'pct') ?> <span class="muted">/ <?= fmt_val($x['cpu_avg'] ?? null, 'pct') ?></span></td>
+        <td><?= fmt_val($x['mem'] ?? null, 'bytes') ?> <span class="muted">/ <?= fmt_val($x['mem_avg'] ?? null, 'bytes') ?></span></td>
+        <td><?= fmt_val($x['disk'] ?? ($a['disk_used'] ?? null), 'bytes') ?><?php if (!empty($a['disk_total'])): ?> <span class="muted">از <?= size_fa($a['disk_total']) ?></span><?php endif; ?></td>
+        <td><?= fmt_val($x['pv'] ?? 0, 'count') ?></td>
+        <td><?= fmt_val($x['bytes'] ?? 0, 'bytes') ?></td>
+        <td><a class="btn small" href="/account/<?= h($u) ?>/usage?range=<?= h($range) ?>">جزئیات</a></td></tr>
+    <?php endforeach; ?></tbody>
+  </table></div>
+  <p class="muted small">CPU به درصد یک هسته است (۱۰۰٪ = یک هسته‌ی کامل). مصرف رم مجموع پروسه‌های همان کاربر است (PHP و Node).</p>
+</div>
+
+<div class="grid2">
+  <div class="card">
+    <h2>سایت‌ها بر اساس بازدید</h2>
+    <?php $maxpv = max(1, ...array_map(fn($s) => (int)$s['pv'], $m['sites'] ?: [['pv' => 1]])); ?>
+    <div class="table-wrap"><table>
+      <thead><tr><th>دامنه</th><th class="bar-cell">بازدید صفحه</th><th>بازدیدکننده</th><th>ترافیک</th><th>۵xx</th></tr></thead>
+      <tbody><?php foreach (array_slice($m['sites'], 0, 30) as $s): ?>
+        <tr><td><a class="ltr" href="/account/<?= h($s['acct']) ?>/usage?range=<?= h($range) ?>&amp;host=<?= h(rawurlencode($s['host'])) ?>"><?= h($s['host']) ?></a></td>
+          <td class="bar-cell"><?= fa(number_format((int)$s['pv'])) ?><div class="hbar"><span class="w<?= (int)round($s['pv'] * 20 / $maxpv) * 5 ?>"></span></div></td>
+          <td><?= fa(number_format((int)$s['uv'])) ?></td><td><?= size_fa((int)$s['bytes']) ?></td>
+          <td><?= (int)$s['s5'] ? '<span class="badge bad">' . fa((int)$s['s5']) . '</span>' : '—' ?></td></tr>
+      <?php endforeach; ?>
+      <?php if (!$m['sites']): ?><tr><td colspan="5" class="muted">هنوز بازدیدی ثبت نشده.</td></tr><?php endif; ?></tbody>
+    </table></div>
+  </div>
+  <div class="card">
+    <h2>سرویس‌ها</h2>
+    <div class="table-wrap"><table>
+      <thead><tr><th>سرویس</th><th>CPU</th><th>رم الان</th><th>بیشینه‌ی رم</th></tr></thead>
+      <tbody><?php foreach ($m['units'] as $s): ?>
+        <tr><td class="ltr small"><?= h($s['unit']) ?></td><td><?= fmt_val($s['cpu_avg'] ?? $s['cpu'], 'pct') ?></td>
+          <td><?= fmt_val($s['mem'], 'bytes') ?></td><td><?= fmt_val($s['mem_max'] ?? null, 'bytes') ?></td></tr>
+      <?php endforeach; ?></tbody>
+    </table></div>
+  </div>
+</div>
+<?php if (!empty($m['traffic_err'])): ?><p class="muted small ltr">traffic parser: <?= h((string)$m['traffic_err']) ?></p><?php endif; ?>

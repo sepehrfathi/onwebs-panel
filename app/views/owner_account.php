@@ -8,6 +8,21 @@
 </div>
 <?php require __DIR__ . '/_domains.php'; ?>
 <div class="grid2">
+  <div class="card">
+    <h2>پکیج</h2>
+    <?php $pi = $a['plan_info'] ?? null; ?>
+    <p><?= $pi ? '<strong>' . h($pi['name']) . '</strong> — دیسک ' . fa($pi['disk_gb']) . ' گیگ، رم ' . fa($pi['ram_mb']) . ' مگ، CPU ' . fa($pi['cpu_pct']) . '٪، ' . fa($pi['domains']) . ' دامنه، ' . fa($pi['dbs']) . ' دیتابیس، ' . fa($pi['mailboxes']) . ' ایمیل' : '<span class="muted">بدون پکیج (بدون محدودیت رم/CPU/تعداد)</span>' ?></p>
+    <form method="post" action="<?= h($mg) ?>" class="row inline"><?= csrf_field() ?><input type="hidden" name="do" value="plan">
+      <select name="plan" class="short"><option value="">بدون پکیج</option><?php foreach ($plans as $p): ?><option value="<?= h($p['slug']) ?>" <?= ($a['plan'] ?? '') === $p['slug'] ? 'selected' : '' ?>><?= h($p['name']) ?></option><?php endforeach; ?></select>
+      <button class="btn small" data-confirm="پکیج اکانت عوض شود؟ (دیسک فقط بزرگ می‌شود)">اعمال</button> <a class="btn small" href="/plans">پکیج‌ها</a></form>
+  </div>
+  <div class="card">
+    <h2>اتصال دامنه‌ی مشتری</h2>
+    <p class="muted small">مشتری این رکوردها را در DNS دامنه‌اش ثبت کند (یا nameserverها را به DNS شما بدهد):</p>
+    <table class="kv small"><tr><th>A  @</th><td class="ltr"><code class="copy"><?= h($dns['server_ips'][0] ?? '') ?></code></td></tr><tr><th>A  www</th><td class="ltr"><code class="copy"><?= h($dns['server_ips'][0] ?? '') ?></code></td></tr></table>
+    <ul class="plain"><?php foreach ($dns['domains'] as $n => $x): ?><li><span class="ltr"><?= h($n) ?></span> <?= $x['ok'] ? '<span class="badge good">به این سرور وصل است</span>' : ($x['a'] ? '<span class="badge warn">به ' . h(implode(', ', $x['a'])) . '</span>' : '<span class="badge bad">رکورد ندارد</span>') ?></li><?php endforeach; ?></ul>
+    <p class="muted small">وقتی وصل شد، از جدول دامنه‌ها SSL بگیرید. رکوردهای ایمیل (MX، SPF، DKIM) در تب ایمیل است.</p>
+  </div>
   <?php if (empty($a['system'])): ?>
   <div class="card">
     <h2>مدیریت اکانت</h2>

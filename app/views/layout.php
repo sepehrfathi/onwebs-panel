@@ -3,8 +3,8 @@
 $nav = $nav ?? '';
 $isAdmin = role() === 'admin';
 $items = $isAdmin
-  ? [['/', 'home', 'داشبورد', 'grid'], ['/accounts/new', 'new', 'اکانت جدید', 'plus'], ['/users', 'users', 'کاربران پنل', 'users'], ['/backups', 'backups', 'بکاپ‌ها', 'archive'], ['/security-center', 'sec', 'مرکز امنیت', 'shield'], ['/settings', 'settings', 'تنظیمات و برند', 'sliders']]
-  : [['/', 'home', 'پیشخوان', 'grid'], ['/files', 'files', 'مدیریت فایل', 'folder'], ['/databases', 'databases', 'دیتابیس', 'db'], ['/email', 'email', 'ایمیل', 'mail'], ['/cron', 'cron', 'کرون‌جاب', 'clock'], ['/logs', 'logs', 'لاگ‌ها', 'list'], ['/backups', 'backups', 'بکاپ', 'archive']];
+  ? [['/', 'home', 'داشبورد', 'grid'], ['/reports', 'reports', 'گزارش‌ها', 'chart'], ['/urls', 'urls', 'URL Manager', 'globe'], ['/accounts/new', 'new', 'اکانت جدید', 'plus'], ['/plans', 'plans', 'پکیج‌ها', 'box'], ['/users', 'users', 'کاربران پنل', 'users'], ['/backups', 'backups', 'بکاپ‌ها', 'archive'], ['/security-center', 'sec', 'مرکز امنیت', 'shield'], ['/settings', 'settings', 'تنظیمات و برند', 'sliders']]
+  : [['/', 'home', 'پیشخوان', 'grid'], ['/usage', 'usage', 'مصرف و بازدید', 'chart'], ['/urls', 'urls', 'URL Manager', 'globe'], ['/files', 'files', 'مدیریت فایل', 'folder'], ['/apps', 'apps', 'اپ Node.js', 'node'], ['/cache', 'cache', 'کش', 'bolt'], ['/terminal', 'terminal', 'ترمینال', 'term'], ['/trash', 'trash', 'سطل زباله', 'trash'], ['/databases', 'databases', 'دیتابیس', 'db'], ['/email', 'email', 'ایمیل', 'mail'], ['/cron', 'cron', 'کرون‌جاب', 'clock'], ['/logs', 'logs', 'لاگ‌ها', 'list'], ['/backups', 'backups', 'بکاپ', 'archive']];
 $flash = take_flash();
 $once = $_SESSION['once'] ?? null; unset($_SESSION['once']);
 ?><!doctype html>
