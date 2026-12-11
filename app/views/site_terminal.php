@@ -1,4 +1,14 @@
-<?php require __DIR__ . '/_acct_tabs.php'; ?>
+<?php require __DIR__ . '/_acct_tabs.php';
+$ai_ = account_info($acct); ?>
+<?php if (role() === 'admin' && empty($ai_['system'])): ?>
+<div class="card row between">
+  <div><strong>دسترسی ترمینال مشتری:</strong> <?= !empty($ai_['terminal']) ? '<span class="badge good">باز</span>' : '<span class="badge">بسته</span>' ?>
+    <span class="muted small">پیش‌فرض بسته است؛ ترمینال فقط مال مدیر است مگر اینجا برای این اکانت باز کنید.</span></div>
+  <form method="post" action="/terminal"><?= csrf_field() ?><input type="hidden" name="acct" value="<?= h($acct) ?>"><input type="hidden" name="back" value="<?= h($base) ?>/terminal">
+    <?php if (!empty($ai_['terminal'])): ?><button name="enabled" value="0" class="btn small danger" data-confirm="دسترسی ترمینال مشتری بسته شود؟ ترمینال‌های باز او هم همین الان بسته می‌شوند.">بستن برای مشتری</button>
+    <?php else: ?><button name="enabled" value="1" class="btn small" data-confirm="مشتری این اکانت بتواند ترمینال باز کند؟">باز کردن برای مشتری</button><?php endif; ?></form>
+</div>
+<?php endif; ?>
 <?php if ($ticket): ?>
 <div class="card">
   <div class="row between"><h2>ترمینال <span class="ltr muted small"><?= h($acct) ?>@<?= h(gethostname() ?: 'server') ?></span></h2>

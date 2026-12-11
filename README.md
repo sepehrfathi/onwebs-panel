@@ -26,9 +26,9 @@ Owner panel on one hostname, client panel on another; every privileged action go
 - **سطل زباله:** حذف فایل و دامنه دومرحله‌ای است؛ اول به سطل زباله، بعد حذف همیشگی (پاک‌سازی خودکار بعد از ۳۰ روز).
 - **اپ‌های Node.js:** ساخت سرویس Node با دامنه، پورت خودکار، env، لاگ، npm و ری‌استارت؛ با کاربر خود اکانت و سقف رم پکیج.
 - **مدیریت کش:** پاک کردن کش وردپرس/Laravel/Next.js و تازه کردن OPcache.
-- **ترمینال وب:** با کاربر خود اکانت (هرگز root)، فقط بعد از کد دومرحله‌ای تازه، بلیت یک‌بارمصرف، بسته شدن بعد از بیکاری و ثبت کامل جلسه.
+- **ترمینال وب:** فقط برای مدیر، روی هر اکانت با کاربر خود همان اکانت (هرگز root)؛ مشتری فقط اگر مدیر برای اکانتش باز کند (بستن دسترسی، ترمینال باز مشتری را فوراً می‌بندد). کد دومرحله‌ای تازه، بلیت یک‌بارمصرف، بسته شدن بعد از بیکاری و ثبت کامل جلسه.
 
-**v1.1 (English):** usage charts and capacity forecast; per-domain visit analytics from nginx logs; hosting plans enforced with systemd slices; URL Manager; two-step delete with Trash; Node.js apps as hardened systemd units; cache management; web terminal (xterm.js, runs as the account user behind a fresh TOTP code, one-time ticket, idle timeout, recorded).
+**v1.1 (English):** usage charts and capacity forecast; per-domain visit analytics from nginx logs; hosting plans enforced with systemd slices; URL Manager; two-step delete with Trash; Node.js apps as hardened systemd units; cache management; web terminal (xterm.js; owner-only by default, opened per account for a client by the owner; runs as the account user behind a fresh TOTP code, one-time ticket, idle timeout, recorded).
 
 ### نسخه‌ی ۱.۲ / Version 1.2
 - نمای کارتی URL Manager با نمودار کوچک بازدید جلوی هر دامنه، بنر خلاصه (بازدید، ترافیک، موارد نیازمند توجه)، مرتب‌سازی و جستجو.
@@ -76,7 +76,7 @@ Root CLI: `sudo onwebs-panelctl <op> '<json args>'` calls the helper directly; `
 - Email tab: put the mail API token at `/etc/onwebs-mail/api/onwebs-panel.token` (root:onwebs-panel 0640). Each client call is scoped to that account's `mail_domains`.
 
 ## تست / Tests
-`tests/e2e.py` is a full end-to-end test (about 165 checks: login, 2FA, CSRF, account lifecycle, isolation and escape attempts, files, trash, URL manager, plans and limits, Node apps, caches, reports, web terminal, databases, cron, email, rate limits). It creates a throwaway account and cleans up after itself. Run it as root on the server after copying `tests/e2e.local.example.json` to `tests/e2e.local.json` and filling in an existing account to test isolation against:
+`tests/e2e.py` is a full end-to-end test (about 175 checks: login, 2FA, CSRF, account lifecycle, isolation and escape attempts, files, trash, URL manager, plans and limits, Node apps, caches, reports, web terminal, databases, cron, email, rate limits). It creates a throwaway account and cleans up after itself. Run it as root on the server after copying `tests/e2e.local.example.json` to `tests/e2e.local.json` and filling in an existing account to test isolation against:
 ```bash
 sudo python3 -I tests/e2e.py
 ```

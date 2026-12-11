@@ -139,6 +139,8 @@ def take_ticket(t, ip):
     a = json.load(open(REG))['accounts'].get(d['user'])
     if not a or a.get('suspended'):
         return None
+    if d.get('by') != 'owner' and not a.get('terminal'):   # client terminals only where the owner switched them on
+        return None
     return d
 
 
@@ -149,7 +151,8 @@ def spawn(user, sid, cols, rows):
     env = ['HOME=' + pw.pw_dir, 'USER=' + user, 'LOGNAME=' + user, 'SHELL=/bin/bash', 'TERM=xterm-256color', 'LANG=C.UTF-8',
            'PATH=/opt/node20/bin:/usr/local/bin:/usr/bin:/bin', 'PS1=\\u@\\h:\\w\\$ ']
     cmd = ['systemd-run', '--scope', '--quiet', '--collect', '--unit=onwebs-term-' + sid, '--slice=onwebs-u-%s.slice' % user,
-           '-p', 'TasksMax=200', '-p', 'RuntimeMaxSec=%d' % (MAX_SESSION + 60), '--',
+           '-p', 'TasksMax=200', '-p', 'RuntimeMaxSec=%d' % (MAX_SESSION + 60),
+           '-p', 'KillSignal=SIGHUP', '-p', 'TimeoutStopSec=5', '--',   # interactive bash ignores SIGTERM: hang up, then SIGKILL after 5s
            'setpriv', '--reuid', str(pw.pw_uid), '--regid', str(pw.pw_gid), '--init-groups', '--no-new-privs', '--',
            'env', '-i'] + env + ['/bin/bash', '--login']
 
@@ -187,7 +190,7 @@ def session(conn):
                 ws.close(4002, 'too many')
                 raise Closed()
             ACTIVE[user] = ACTIVE.get(user, 0) + 1
-        sid = '%s-%s' % (user, os.urandom(4).hex())
+        sid = '%s-%s%s' % (user, 'o' if t.get('by') == 'owner' else 'c', os.urandom(4).hex())
         cols = max(20, min(400, int(hello.get('cols', 100))))
         rows = max(5, min(200, int(hello.get('rows', 30))))
         os.makedirs(REC, mode=0o700, exist_ok=True)
@@ -243,7 +246,7 @@ def session(conn):
         pass
     finally:
         if p is not None:
-            subprocess.run(['systemctl', 'stop', 'onwebs-term-%s.scope' % sid], capture_output=True, timeout=20)
+            subprocess.run(['systemctl', 'kill', '--signal=SIGKILL', 'onwebs-term-%s.scope' % sid], capture_output=True, timeout=20)
             try:
                 p.kill()
             except OSError:

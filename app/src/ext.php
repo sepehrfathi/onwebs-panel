@@ -257,6 +257,22 @@ function cache_post(array $ctx): never {
 }
 
 // ---------- terminal ----------
+function owner_terminal(): never {
+    render('owner_terminal', ['title' => 'ترمینال', 'nav' => 'terminal', 't' => helper('term.sessions')]);
+}
+
+function owner_terminal_post(): never {
+    $u = post('acct');
+    if (!preg_match('/^[a-z][a-z0-9]{2,15}$/', $u)) throw new HelperError('اکانت نامعتبر.');
+    $on = post('enabled') === '1';
+    $r = helper('acct.set_terminal', ['user' => $u, 'enabled' => $on]);
+    activity(($on ? 'باز کردن' : 'بستن') . ' دسترسی ترمینال مشتری', $u);
+    flash('ok', $on ? 'مشتری اکانت ' . $u . ' حالا می‌تواند ترمینال را (با کاربر خودش و کد دومرحله‌ای) باز کند.'
+                    : 'دسترسی ترمینال مشتری ' . $u . ' بسته شد' . ($r['closed'] ? ' و ' . fa($r['closed']) . ' ترمینال باز او همین الان بسته شد.' : '.'));
+    $back = post('back');
+    redirect(preg_match('#^/account/[a-z0-9]+/terminal$#', $back) ? $back : '/terminal');
+}
+
 function terminal_page(array $ctx, ?string $ticket = null): never {
     $me = current_user();
     if ($ticket) {
@@ -282,10 +298,10 @@ function terminal_post(array $ctx): never {
     terminal_page($ctx, (string)$t);
 }
 
-/** What the account's plan allows (null plan = no limits, terminal only for the owner). */
+/** What the account may use (null plan = no limits). The terminal is the owner's; a client gets it only per account, by the owner. */
 function plan_allows(array $a, string $what): bool {
     $p = $a['plan_info'] ?? null;
-    if ($what === 'terminal') return role() === 'admin' || (!empty($p) && !empty($p['terminal']));
+    if ($what === 'terminal') return role() === 'admin' || !empty($a['terminal']);   // clients only where the owner switched it on
     if ($what === 'node') return !$p || !empty($p['node']);
     return true;
 }

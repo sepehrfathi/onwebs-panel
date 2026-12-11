@@ -11,7 +11,7 @@
       <ul>
         <li>دیسک: <?= fa($p['disk_gb']) ?> گیگ</li><li>رم: <?= fa($p['ram_mb']) ?> مگ · CPU: <?= fa($p['cpu_pct']) ?>٪ (<?= fa(round($p['cpu_pct'] / 100, 1)) ?> هسته)</li>
         <li>دامنه: <?= fa($p['domains']) ?> · دیتابیس: <?= fa($p['dbs']) ?></li><li>ایمیل: <?= fa($p['mailboxes']) ?> صندوق، هرکدام <?= fa($p['mail_mb']) ?> مگ</li>
-        <li>اپ Node: <?= $p['node'] ? fa($p['apps']) : 'ندارد' ?> · ترمینال: <?= $p['terminal'] ? 'دارد' : 'ندارد' ?></li><li>ترافیک ماهانه: <?= $p['traffic_gb'] ? fa($p['traffic_gb']) . ' گیگ' : 'نامحدود' ?></li>
+        <li>اپ Node: <?= $p['node'] ? fa($p['apps']) : 'ندارد' ?></li><li>ترافیک ماهانه: <?= $p['traffic_gb'] ? fa($p['traffic_gb']) . ' گیگ' : 'نامحدود' ?></li>
       </ul>
       <div class="muted small"><?= fa($p['used']) ?> اکانت روی این پکیج</div>
       <div class="acts"><a class="btn small" href="/plans?edit=<?= h(rawurlencode($p['slug'])) ?>#new">ویرایش</a>
@@ -38,7 +38,6 @@
       <label>ترافیک ماهانه (گیگ، ۰ = نامحدود)<input name="traffic_gb" value="<?= h((string)$e['traffic_gb']) ?>" class="ltr" inputmode="numeric"></label>
     </div>
     <label class="check"><input type="checkbox" name="node" value="1" <?= $e['node'] ? 'checked' : '' ?>> اپ Node.js مجاز است</label>
-    <label class="check"><input type="checkbox" name="terminal" value="1" <?= $e['terminal'] ? 'checked' : '' ?>> مشتری به ترمینال دسترسی دارد (با کاربر خودش، با ورود دومرحله‌ای)</label>
     <button class="btn primary">ذخیره</button> <?php if ($edit): ?><a class="btn" href="/plans">انصراف</a><?php endif; ?>
   </form>
   <p class="muted small">رم و CPU برای اپ‌های Node و ترمینال اکانت سقف سخت است و تعداد پروسه‌های PHP هم بر اساس رم تنظیم می‌شود. با تغییر پکیج، روی همه‌ی اکانت‌های آن اعمال می‌شود. فضای دیسک فقط افزایش پیدا می‌کند.</p>

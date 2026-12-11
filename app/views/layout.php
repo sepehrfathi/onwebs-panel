@@ -3,8 +3,12 @@
 $nav = $nav ?? '';
 $isAdmin = role() === 'admin';
 $items = $isAdmin
-  ? [['/', 'home', 'داشبورد', 'grid'], ['/reports', 'reports', 'گزارش‌ها', 'chart'], ['/urls', 'urls', 'URL Manager', 'globe'], ['/accounts/new', 'new', 'اکانت جدید', 'plus'], ['/plans', 'plans', 'پکیج‌ها', 'box'], ['/users', 'users', 'کاربران پنل', 'users'], ['/backups', 'backups', 'بکاپ‌ها', 'archive'], ['/security-center', 'sec', 'مرکز امنیت', 'shield'], ['/settings', 'settings', 'تنظیمات و برند', 'sliders']]
+  ? [['/', 'home', 'داشبورد', 'grid'], ['/reports', 'reports', 'گزارش‌ها', 'chart'], ['/urls', 'urls', 'URL Manager', 'globe'], ['/terminal', 'terminal', 'ترمینال', 'term'], ['/accounts/new', 'new', 'اکانت جدید', 'plus'], ['/plans', 'plans', 'پکیج‌ها', 'box'], ['/users', 'users', 'کاربران پنل', 'users'], ['/backups', 'backups', 'بکاپ‌ها', 'archive'], ['/security-center', 'sec', 'مرکز امنیت', 'shield'], ['/settings', 'settings', 'تنظیمات و برند', 'sliders']]
   : [['/', 'home', 'پیشخوان', 'grid'], ['/usage', 'usage', 'مصرف و بازدید', 'chart'], ['/urls', 'urls', 'URL Manager', 'globe'], ['/files', 'files', 'مدیریت فایل', 'folder'], ['/apps', 'apps', 'اپ Node.js', 'node'], ['/cache', 'cache', 'کش', 'bolt'], ['/terminal', 'terminal', 'ترمینال', 'term'], ['/trash', 'trash', 'سطل زباله', 'trash'], ['/databases', 'databases', 'دیتابیس', 'db'], ['/email', 'email', 'ایمیل', 'mail'], ['/cron', 'cron', 'کرون‌جاب', 'clock'], ['/logs', 'logs', 'لاگ‌ها', 'list'], ['/backups', 'backups', 'بکاپ', 'archive']];
+if (!$isAdmin && empty($bare) && !empty($me['account'])) {   // client: no terminal entry unless the owner opened it for this account
+    try { $ok_ = plan_allows(account_info($me['account']), 'terminal'); } catch (Throwable) { $ok_ = false; }
+    if (!$ok_) $items = array_values(array_filter($items, fn($x) => $x[1] !== 'terminal'));
+}
 $sw = null; $cur = null;
 if ($isAdmin && empty($bare)) {   // workspace switcher (whole server ↔ one account), list cached for a minute
     $c_ = $_SESSION['acct_nav'] ?? null;

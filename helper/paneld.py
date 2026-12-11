@@ -2751,10 +2751,9 @@ def op_term_ticket(args, actor):
     ip = s(args, 'ip', RE_IP)
     if a.get('suspended'):
         raise Bad('account is suspended')
-    if args.get('by') != 'owner':
-        p = plan_of(a)
-        if not p or not p.get('terminal'):
-            raise Bad('plan does not include terminal')
+    by = 'owner' if args.get('by') == 'owner' else 'client'
+    if by == 'client' and not a.get('terminal'):
+        raise Bad('terminal not enabled for this account')
     apply_limits(u, a)
     os.makedirs(TERM_DIR, mode=0o700, exist_ok=True)
     now_ = time.time()
@@ -2768,19 +2767,53 @@ def op_term_ticket(args, actor):
     h = hashlib.sha256(t.encode()).hexdigest()
     fd = os.open(os.path.join(TERM_DIR, h), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
     with os.fdopen(fd, 'w') as f:
-        json.dump({'user': u, 'ip': ip, 'exp': now_ + 60, 'actor': actor}, f)
+        json.dump({'user': u, 'ip': ip, 'exp': now_ + 60, 'actor': actor, 'by': by}, f)
     return t
 
 
+def term_scopes(u, who='c'):
+    """Running terminal scopes of an account; who='c' = opened by the client, 'o' = by the owner, '' = all."""
+    pat = 'onwebs-term-%s-%s*' % (u, who) if u else 'onwebs-term-*'
+    p = run(['systemctl', 'list-units', '--type=scope', '--state=running', '--plain', '--no-legend', pat], check=False)
+    return [ln.split()[0] for ln in p.stdout.decode().splitlines() if ln.strip()]
+
+
+def op_acct_set_terminal(args, actor):
+    """Owner switch: may this account's client open a terminal? Switching off closes the client's open terminals now."""
+    u, a = acct(args)
+    on = args.get('enabled') is True
+    r = reg()
+    if on:
+        r['accounts'][u]['terminal'] = True
+    else:
+        r['accounts'][u].pop('terminal', None)
+    save_reg(r)
+    closed = 0
+    if not on:
+        for sc in term_scopes(u, 'c'):
+            run(['systemctl', 'kill', '--signal=SIGKILL', sc], check=False, timeout=20)   # bash ignores SIGTERM; end it now
+            closed += 1
+    return {'terminal': on, 'closed': closed}
+
+
 def op_term_sessions(args, actor):
-    """Recent terminal sessions (owner view)."""
+    """Terminal overview for the owner: who may open one, what is open now, recent recorded sessions."""
     d = '/var/log/onwebs-panel/term'
-    out = []
+    rec = []
     if os.path.isdir(d):
-        for f in sorted(os.listdir(d), reverse=True)[:60]:
+        for f in sorted(os.listdir(d), key=lambda f: os.path.getmtime(os.path.join(d, f)), reverse=True)[:40]:
             if f.endswith('.log'):
-                out.append({'file': f, 'size': os.path.getsize(os.path.join(d, f))})
-    return out
+                fp = os.path.join(d, f)
+                rec.append({'file': f, 'size': os.path.getsize(fp), 'mtime': int(os.path.getmtime(fp))})
+    live = {}
+    for sc in term_scopes('', ''):
+        m = re.match(r'onwebs-term-([a-z][a-z0-9]{2,15})-([co])', sc)
+        if m:
+            live.setdefault(m.group(1), {'c': 0, 'o': 0})[m.group(2)] += 1
+    accts = [{'user': u, 'label': a.get('label') or u, 'terminal': bool(a.get('terminal')), 'suspended': bool(a.get('suspended')),
+              'system': bool(a.get('system')), 'domain': a['domains'][0]['name'] if a['domains'] else '', 'live': live.get(u, {'c': 0, 'o': 0})}
+             for u, a in sorted(reg()['accounts'].items())]
+    return {'accounts': accts, 'recent': rec}
 
 # ---------- Trash (two-step delete, like cPanel): files go to ~/.trash, domains are switched off and parked ----------
 TRASH = '.trash'
@@ -3135,7 +3168,7 @@ OPS = {
     'app.list': op_app_list, 'app.get': op_app_get, 'app.create': op_app_create, 'app.action': op_app_action, 'app.env': op_app_env,
     'app.config': op_app_config, 'app.npm': op_app_npm, 'app.delete': op_app_delete,
     'cache.list': op_cache_list, 'cache.clear': op_cache_clear, 'cache.opcache': op_cache_opcache,
-    'term.ticket': op_term_ticket, 'term.sessions': op_term_sessions,
+    'term.ticket': op_term_ticket, 'term.sessions': op_term_sessions, 'acct.set_terminal': op_acct_set_terminal,
     'trash.list': op_trash_list, 'trash.restore': op_trash_restore, 'trash.purge': op_trash_purge,
     'domain.trash': op_domain_trash, 'domain.restore': op_domain_restore, 'domain.purge': op_domain_purge, 'url.list': op_url_list,
 }
