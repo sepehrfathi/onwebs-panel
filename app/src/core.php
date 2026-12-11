@@ -2,7 +2,7 @@
 // OnWebs Panel — core: config, storage, sessions, CSRF, auth, TOTP, root-helper client, formatting.
 declare(strict_types=1);
 
-const PANEL_VERSION = '1.2.0';
+const PANEL_VERSION = '1.3.0';
 const PANEL_STATE = '/var/lib/onwebs-panel';
 const PANEL_DB = PANEL_STATE . '/panel.db';
 const PANEL_XFER = PANEL_STATE . '/xfer';
@@ -31,7 +31,12 @@ function db(): PDO {
       CREATE TABLE IF NOT EXISTS attempts(ip TEXT, username TEXT, ts INTEGER);
       CREATE INDEX IF NOT EXISTS attempts_ts ON attempts(ts);
       CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT);
-      CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, ts TEXT, username TEXT, account TEXT, ip TEXT, action TEXT);");
+      CREATE TABLE IF NOT EXISTS activity(id INTEGER PRIMARY KEY, ts TEXT, username TEXT, account TEXT, ip TEXT, action TEXT);
+      CREATE TABLE IF NOT EXISTS passkeys(id INTEGER PRIMARY KEY, user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+        cred_id TEXT UNIQUE NOT NULL, pubkey TEXT NOT NULL, alg INTEGER, sign_count INTEGER DEFAULT 0, name TEXT, aaguid TEXT,
+        created TEXT, last_used TEXT, last_ip TEXT);
+      CREATE INDEX IF NOT EXISTS passkeys_user ON passkeys(user_id);
+      DELETE FROM passkeys WHERE user_id NOT IN (SELECT id FROM users);");   // never let a reused user id inherit passkeys
     return $pdo;
 }
 
@@ -144,15 +149,24 @@ function current_user(): ?array {
 function require_login(): array {
     $u = current_user();
     if (!$u) redirect('/login');
-    if ($u['role'] === 'owner' && !$u['totp_enabled'] && !in_array(route_path(), ['/security', '/security/password', '/security/2fa', '/logout'], true)) {
-        flash('warn', 'برای مدیر، ورود دومرحله‌ای اجباری است. اول آن را فعال کنید.');
+    $free = ['/security', '/security/password', '/security/2fa', '/security/passkey', '/logout'];
+    if ($u['role'] === 'owner' && !has_second_factor($u) && !in_array(route_path(), $free, true)) {
+        flash('warn', 'برای مدیر، ورود دومرحله‌ای اجباری است: یک Passkey بسازید یا کد Authenticator را فعال کنید.');
         redirect('/security');
     }
-    if ($u['must_change'] && !in_array(route_path(), ['/security', '/security/password', '/security/2fa', '/logout'], true)) {
+    if ($u['must_change'] && !in_array(route_path(), $free, true)) {
         flash('warn', 'لطفاً رمز عبور موقت را عوض کنید.');
         redirect('/security');
     }
     return $u;
+}
+
+/** TOTP or at least one passkey. */
+function has_second_factor(array $u): bool {
+    if ($u['totp_enabled']) return true;
+    $st = db()->prepare('SELECT COUNT(*) FROM passkeys WHERE user_id=?');
+    $st->execute([$u['id']]);
+    return (int)$st->fetchColumn() > 0;
 }
 
 function auth_log(string $what, string $user): void {

@@ -28,6 +28,8 @@ Owner panel on one hostname, client panel on another; every privileged action go
 - **مدیریت کش:** پاک کردن کش وردپرس/Laravel/Next.js و تازه کردن OPcache.
 - **ترمینال وب:** فقط برای مدیر، روی هر اکانت با کاربر خود همان اکانت (هرگز root)؛ مشتری فقط اگر مدیر برای اکانتش باز کند (بستن دسترسی، ترمینال باز مشتری را فوراً می‌بندد). کد دومرحله‌ای تازه، بلیت یک‌بارمصرف، بسته شدن بعد از بیکاری و ثبت کامل جلسه.
 
+**v1.3 (English):** passkey (WebAuthn) sign-in: password-less login, passkey as the second step after the password, passkey to unlock the web terminal; up to 3 named passkeys per user on the security page (adding one needs the current password); passkey failures feed the fail2ban jail.
+
 **v1.1 (English):** usage charts and capacity forecast; per-domain visit analytics from nginx logs; hosting plans enforced with systemd slices; URL Manager; two-step delete with Trash; Node.js apps as hardened systemd units; cache management; web terminal (xterm.js; owner-only by default, opened per account for a client by the owner; runs as the account user behind a fresh TOTP code, one-time ticket, idle timeout, recorded).
 
 ### نسخه‌ی ۱.۲ / Version 1.2
@@ -42,7 +44,7 @@ Owner panel on one hostname, client panel on another; every privileged action go
 - The PHP app runs as its own unprivileged user in its own PHP-FPM pool (`open_basedir`, `exec`-family disabled, no URL fopen). It never runs as root.
 - Privileged work goes to `helper/paneld.py` over a Unix socket (systemd socket activation, `SO_PEERCRED` check). Strict allowlist of operations, regex validation of every argument, a global lock, audit log with secrets redacted, and every config file is copied to `/root/rollback/panel/<time>/` before it is changed.
 - File and cron operations run in a child process that drops to the site user's uid/gid; paths are confined with `realpath`, symlinks are not followed for delete/rename.
-- Argon2id passwords, TOTP 2FA (mandatory for owners, replay-protected), CSRF token + Origin check, `__Host-` cookies (Secure, HttpOnly, SameSite=Strict), strict CSP with no inline code, no external CDN or fonts, rate limits in the app plus nginx, and a fail2ban jail on panel logins.
+- Argon2id passwords, passkeys (WebAuthn, up to 3 per user, user verification required, own verifier with no third-party code: ES256/RS256, origin + RP id + signature counter checks) for password-less sign-in or as the second step, TOTP 2FA (replay-protected); owners must have a passkey or TOTP, CSRF token + Origin check, `__Host-` cookies (Secure, HttpOnly, SameSite=Strict), strict CSP with no inline code, no external CDN or fonts, rate limits in the app plus nginx, and a fail2ban jail on panel logins.
 
 ## نیازمندی‌ها / Requirements
 - Ubuntu 24.04, root access
@@ -68,7 +70,7 @@ sudo certbot --nginx -d admin.example.com -d panel.example.com
 
 First login: open `https://ADMIN_HOST`, sign in as `admin` with the temporary password, choose a new password, then scan the QR code with an authenticator app (2FA is mandatory for owners).
 
-Root CLI: `sudo onwebs-panelctl <op> '<json args>'` calls the helper directly; `sudo -u onwebs-panel php /opt/onwebs-panel/bin/cli.php reset-2fa <user>` resets a lost 2FA.
+Root CLI: `sudo onwebs-panelctl <op> '<json args>'` calls the helper directly; `sudo -u onwebs-panel php /opt/onwebs-panel/bin/cli.php reset-2fa <user>` resets a lost 2FA (TOTP and all passkeys of that user).
 
 ## پیکربندی / Configuration
 - `/etc/onwebs-panel/panel.json` — hostnames, admin email, `webmail_url`
@@ -76,7 +78,7 @@ Root CLI: `sudo onwebs-panelctl <op> '<json args>'` calls the helper directly; `
 - Email tab: put the mail API token at `/etc/onwebs-mail/api/onwebs-panel.token` (root:onwebs-panel 0640). Each client call is scoped to that account's `mail_domains`.
 
 ## تست / Tests
-`tests/e2e.py` is a full end-to-end test (about 175 checks: login, 2FA, CSRF, account lifecycle, isolation and escape attempts, files, trash, URL manager, plans and limits, Node apps, caches, reports, web terminal, databases, cron, email, rate limits). It creates a throwaway account and cleans up after itself. Run it as root on the server after copying `tests/e2e.local.example.json` to `tests/e2e.local.json` and filling in an existing account to test isolation against:
+`tests/e2e.py` is a full end-to-end test (about 195 checks: login, 2FA, passkeys with a software authenticator, CSRF, account lifecycle, isolation and escape attempts, files, trash, URL manager, plans and limits, Node apps, caches, reports, web terminal, databases, cron, email, rate limits). It creates a throwaway account and cleans up after itself. Run it as root on the server after copying `tests/e2e.local.example.json` to `tests/e2e.local.json` and filling in an existing account to test isolation against:
 ```bash
 sudo python3 -I tests/e2e.py
 ```

@@ -275,11 +275,16 @@ function owner_terminal_post(): never {
 
 function terminal_page(array $ctx, ?string $ticket = null): never {
     $me = current_user();
+    $ok = $_SESSION['term_ok'] ?? null;   // set by a passkey check a moment ago (single use, 60 s)
+    if (!$ticket && q('open') === '1' && $ok && $ok[0] === $ctx['acct'] && $ok[1] > time() - 60) {
+        unset($_SESSION['term_ok']);
+        $ticket = term_issue($ctx);
+    }
     if ($ticket) {
         // xterm.js injects a <style> element and the page opens a same-origin WebSocket
         header("Content-Security-Policy: default-src 'self'; img-src 'self' data:; style-src 'self' 'unsafe-inline'; script-src 'self'; font-src 'self'; connect-src 'self' wss://" . ($_SERVER['HTTP_HOST'] ?? '') . "; frame-ancestors 'none'; form-action 'self'; base-uri 'none'; object-src 'none'");
     }
-    site_render($ctx, 'site_terminal', 'terminal', 'ترمینال', ['ticket' => $ticket, 'has2fa' => !empty($me['totp_enabled'])]);
+    site_render($ctx, 'site_terminal', 'terminal', 'ترمینال', ['ticket' => $ticket, 'has2fa' => !empty($me['totp_enabled']), 'hasPasskey' => (bool)passkeys_of((int)$me['id'])]);
 }
 
 function terminal_post(array $ctx): never {
@@ -293,9 +298,29 @@ function terminal_post(array $ctx): never {
         redirect($ctx['base'] . '/terminal');
     }
     db()->prepare('UPDATE users SET totp_last=? WHERE id=?')->execute([$step, $me['id']]);
+    terminal_page($ctx, term_issue($ctx));
+}
+
+function term_issue(array $ctx): string {
     $t = helper('term.ticket', ['user' => $ctx['acct'], 'ip' => client_ip(), 'by' => $ctx['isOwner'] ? 'owner' : 'client']);
     activity('باز کردن ترمینال', $ctx['acct']);
-    terminal_page($ctx, (string)$t);
+    return (string)$t;
+}
+
+/** Fresh passkey check instead of the 6-digit code before a terminal opens. */
+function terminal_passkey(array $ctx): never {
+    $me = current_user();
+    if (too_many_attempts($me['username'])) json_out(['error' => 'تلاش‌های ناموفق زیاد بود؛ کمی بعد دوباره امتحان کنید.'], 429);
+    if (post('a') === 'options') json_out(wa_get_options('term', array_column(passkeys_of((int)$me['id']), 'cred_id')));
+    try {
+        [$pk, , $cnt] = wa_verify_get('term', $_POST, 'passkey_find');
+        if ((int)$pk['user_id'] !== (int)$me['id']) throw new WebAuthnError('passkey of another user');
+    } catch (WebAuthnError $e) {
+        wa_fail($e, $me['username']);
+    }
+    passkey_used($pk, $cnt);
+    $_SESSION['term_ok'] = [$ctx['acct'], time()];
+    json_out(['redirect' => $ctx['base'] . '/terminal?open=1']);
 }
 
 /** What the account may use (null plan = no limits). The terminal is the owner's; a client gets it only per account, by the owner. */

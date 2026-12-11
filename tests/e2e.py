@@ -137,7 +137,7 @@ def cleanup():
         helper('acct.set_plan', {'user': TA, 'plan': ''}) if helper('acct.get', {'user': TA}).get('ok') else None
         helper('plan.delete', {'slug': 'ze2e'})
     subprocess.run(['runuser', '-u', 'onwebs-panel', '--', 'sqlite3', '/var/lib/onwebs-panel/panel.db',
-                    "DELETE FROM users WHERE username IN ('%s','%s'); DELETE FROM attempts;" % (TU, TA)], capture_output=True)
+                    "DELETE FROM passkeys WHERE user_id IN (SELECT id FROM users WHERE username IN ('%s','%s')); DELETE FROM users WHERE username IN ('%s','%s'); DELETE FROM attempts;" % (TU, TA, TU, TA)], capture_output=True)
     if helper('acct.get', {'user': TA}).get('ok'):
         helper('acct.delete', {'user': TA, 'confirm': TA})
         time.sleep(12)
@@ -203,6 +203,150 @@ def ws_read_until(s, buf, needle, timeout=15):
             out += buf[off:off + ln]
             buf = buf[off + ln:]
     return out
+
+
+# ---------- software passkey (WebAuthn) authenticator for tests ----------
+def cbor(v):
+    def head(mt, n):
+        if n < 24: return bytes([mt << 5 | n])
+        if n < 256: return bytes([mt << 5 | 24, n])
+        if n < 65536: return bytes([mt << 5 | 25]) + struct.pack('>H', n)
+        return bytes([mt << 5 | 26]) + struct.pack('>I', n)
+    if isinstance(v, bool): return b'\xf5' if v else b'\xf4'
+    if isinstance(v, int): return head(0, v) if v >= 0 else head(1, -1 - v)
+    if isinstance(v, bytes): return head(2, len(v)) + v
+    if isinstance(v, str): b = v.encode(); return head(3, len(b)) + b
+    if isinstance(v, list): return head(4, len(v)) + b''.join(cbor(x) for x in v)
+    if isinstance(v, dict): return head(5, len(v)) + b''.join(cbor(k) + cbor(x) for k, x in v.items())
+    raise TypeError(v)
+
+
+def b64u(b):
+    return base64.urlsafe_b64encode(b).rstrip(b'=').decode()
+
+
+def ub64u(s):
+    return base64.urlsafe_b64decode(s + '=' * (-len(s) % 4))
+
+
+class SoftKey:
+    def __init__(self, host):
+        from cryptography.hazmat.primitives.asymmetric import ec
+        self.ec = ec
+        self.host = host
+        self.key = ec.generate_private_key(ec.SECP256R1())
+        self.cid = os.urandom(32)
+        self.count = 0
+        self.handle = None
+
+    def _ad(self, flags, extra=b''):
+        self.count += 1
+        return hashlib.sha256(self.host.encode()).digest() + bytes([flags]) + struct.pack('>I', self.count) + extra
+
+    def create(self, opts, origin=None):
+        n = self.key.public_key().public_numbers()
+        cose = {1: 2, 3: -7, -1: 1, -2: n.x.to_bytes(32, 'big'), -3: n.y.to_bytes(32, 'big')}
+        self.handle = opts['user']['id']
+        ad = self._ad(0x45, b'\0' * 16 + struct.pack('>H', len(self.cid)) + self.cid + cbor(cose))
+        cdj = json.dumps({'type': 'webauthn.create', 'challenge': opts['challenge'], 'origin': origin or 'https://' + self.host}).encode()
+        return {'a': 'register', 'clientDataJSON': b64u(cdj), 'attestationObject': b64u(cbor({'fmt': 'none', 'attStmt': {}, 'authData': ad}))}
+
+    def get(self, opts, origin=None, uv=True, tamper=False):
+        from cryptography.hazmat.primitives import hashes
+        ad = self._ad(0x05 if uv else 0x01)
+        cdj = json.dumps({'type': 'webauthn.get', 'challenge': opts['challenge'], 'origin': origin or 'https://' + self.host}).encode()
+        sig = self.key.sign(ad + hashlib.sha256(cdj).digest(), self.ec.ECDSA(hashes.SHA256()))
+        if tamper:
+            sig = sig[:-1] + bytes([sig[-1] ^ 1])
+        return {'a': 'verify', 'id': b64u(self.cid), 'clientDataJSON': b64u(cdj), 'authenticatorData': b64u(ad), 'signature': b64u(sig), 'userHandle': self.handle or ''}
+
+
+def pk_post(b, path, fields):
+    st, hd, body = b.req('POST', path, fields)
+    try:
+        return st, json.loads(body)
+    except ValueError:
+        return st, {'raw': body[:200]}
+
+
+def passkeys(a, c, pw2):
+    print('== passkeys')
+    subprocess.run(['runuser', '-u', 'onwebs-panel', '--', 'sqlite3', '/var/lib/onwebs-panel/panel.db', 'DELETE FROM attempts;'], capture_output=True)
+    k1 = SoftKey(ADMIN)
+    st, o = pk_post(a, '/security/passkey', {'a': 'options', 'name': 'k1', 'password': 'wrong-pass-1'})
+    check('passkey add needs current password', 'error' in o and 'رمز' in o['error'], o)
+    st, o = pk_post(a, '/security/passkey', {'a': 'options', 'name': 'لپ‌تاپ تست', 'password': pw2})
+    check('passkey creation options', o.get('rp', {}).get('id') == ADMIN and o.get('authenticatorSelection', {}).get('userVerification') == 'required', o)
+    st, r = pk_post(a, '/security/passkey', k1.create(o))
+    check('passkey registered', r.get('redirect') == '/security', r)
+    st, body = a.get('/security')
+    check('passkey listed', 'لپ‌تاپ تست' in body and 'Passkeyها' in body)
+
+    # username-less login on a fresh browser
+    n = Browser(ADMIN); n.get('/login')
+    st, o = pk_post(n, '/login/passkey', {'a': 'options'})
+    check('login options: discoverable, UV required', o.get('rpId') == ADMIN and o.get('allowCredentials') == [] and o.get('userVerification') == 'required', o)
+    st, r = pk_post(n, '/login/passkey', k1.get(o, tamper=True))
+    check('tampered signature refused', st == 400 and 'error' in r, r)
+    st, o = pk_post(n, '/login/passkey', {'a': 'options'})
+    st, r = pk_post(n, '/login/passkey', k1.get(o, origin='https://evil.example'))
+    check('wrong origin refused', st == 400, r)
+    st, o = pk_post(n, '/login/passkey', {'a': 'options'})
+    st, r = pk_post(n, '/login/passkey', k1.get(o, uv=False))
+    check('no user verification refused', st == 400, r)
+    st, o = pk_post(n, '/login/passkey', {'a': 'options'})
+    ok_resp = k1.get(o)
+    st, r = pk_post(n, '/login/passkey', ok_resp)
+    check('passkey login (no password, no code)', r.get('redirect') == '/', r)
+    st, body = n.get('/')
+    check('dashboard after passkey login', 'اکانت‌ها و سایت‌ها' in body)
+    n2 = Browser(ADMIN); n2.get('/login')
+    st, r = pk_post(n2, '/login/passkey', ok_resp)
+    check('assertion replay refused', st == 400, r)
+    log = open('/var/log/onwebs-panel/auth.log').read()
+    check('passkey login logged', 'auth success passkey' in log and 'auth passkey failure' in log)
+
+    # owner passkey is not valid on the client panel (separate relying party)
+    cc = Browser(CLIENT); cc.get('/login')
+    st, o = pk_post(cc, '/login/passkey', {'a': 'options'})
+    k1c = SoftKey(CLIENT); k1c.cid = k1.cid; k1c.key = k1.key; k1c.count = k1.count + 5
+    st, r = pk_post(cc, '/login/passkey', k1c.get(o))
+    check('owner passkey refused on client panel', st == 400, r)
+    k1.count = k1c.count
+
+    # password + passkey as the second step
+    subprocess.run(['runuser', '-u', 'onwebs-panel', '--', 'sqlite3', '/var/lib/onwebs-panel/panel.db', 'DELETE FROM attempts;'], capture_output=True)
+    p2 = Browser(ADMIN); p2.get('/login')
+    st, body = p2.post('/login', {'username': TU, 'password': pw2})
+    check('2FA step offers passkey and code', 'تأیید با Passkey' in body and 'تأیید کد' in body)
+    st, o = pk_post(p2, '/login/2fa/passkey', {'a': 'options'})
+    check('2FA options list only own passkeys', [x['id'] for x in o.get('allowCredentials', [])] == [b64u(k1.cid)], o)
+    st, r = pk_post(p2, '/login/2fa/passkey', k1.get(o))
+    check('password + passkey login', r.get('redirect') == '/', r)
+
+    # terminal unlock with a passkey
+    st, o = pk_post(a, '/account/%s/terminal/passkey' % TA, {'a': 'options'})
+    st, r = pk_post(a, '/account/%s/terminal/passkey' % TA, k1.get(o))
+    check('terminal unlocked by passkey', r.get('redirect', '').endswith('/terminal?open=1'), r)
+    st, body = a.get(r.get('redirect', '/'))
+    check('terminal ticket after passkey', 'data-ticket="' in body)
+    st, body = a.get('/account/%s/terminal?open=1' % TA)
+    check('passkey unlock is single use', 'data-ticket="' not in body)
+
+    # limit of 3
+    keys = [k1]
+    for i in (2, 3):
+        k = SoftKey(ADMIN)
+        st, o = pk_post(a, '/security/passkey', {'a': 'options', 'name': 'k%d' % i, 'password': pw2})
+        st, r = pk_post(a, '/security/passkey', k.create(o))
+        keys.append(k)
+    st, body = a.get('/security')
+    check('three passkeys', body.count('name="a" value="delete"') == 3 and 'به سقف' in body)
+    st, o = pk_post(a, '/security/passkey', {'a': 'options', 'name': 'k4', 'password': pw2})
+    check('fourth passkey refused', 'error' in o and 'حداکثر' in o['error'], o)
+    ids = re.findall(r'name="a" value="delete"><input type="hidden" name="id" value="(\d+)"', body)
+    st, body = a.post('/security/passkey', {'a': 'delete', 'id': ids[-1]})
+    check('passkey deleted', 'حذف شد' in body and body.count('name="a" value="delete"') == 2, alerts(body))
 
 
 def v11(a, c, secret):
@@ -449,7 +593,7 @@ def main():
     # fresh login with 2FA
     a = Browser(ADMIN); a.get('/login')
     st, body = a.post('/login', {'username': TU, 'password': pw2})
-    check('2FA prompt after password', 'کد ورود دومرحله‌ای' in body)
+    check('2FA prompt after password', 'ورود دومرحله‌ای' in body and 'تأیید کد' in body)
     time.sleep(31 - int(time.time()) % 30)
     st, body = a.post('/login/2fa', {'code': '000000'})
     check('wrong TOTP at login rejected', 'درست نیست' in body)
@@ -652,6 +796,7 @@ def main():
 
     print('== rate limiting / fail2ban log')
     v11(a, c, secret)
+    passkeys(a, c, pw2)
 
     b = Browser(CLIENT); b.get('/login')
     for _ in range(7):
@@ -678,7 +823,7 @@ def main():
 
     # cleanup panel users and archived test data
     subprocess.run(['runuser', '-u', 'onwebs-panel', '--', 'sqlite3', '/var/lib/onwebs-panel/panel.db',
-                    "DELETE FROM users WHERE username IN ('%s','%s'); DELETE FROM attempts;" % (TU, TA)], capture_output=True)
+                    "DELETE FROM passkeys WHERE user_id IN (SELECT id FROM users WHERE username IN ('%s','%s')); DELETE FROM users WHERE username IN ('%s','%s'); DELETE FROM attempts;" % (TU, TA, TU, TA)], capture_output=True)
     for f in os.listdir('/var/lib/volumes/deleted'):
         if f.startswith(TA):
             os.unlink(os.path.join('/var/lib/volumes/deleted', f))

@@ -163,9 +163,11 @@ function owner_users_post(): never {
             break;
         case 'reset2fa':
             db()->prepare('UPDATE users SET totp_secret=NULL, totp_enabled=0, totp_last=0 WHERE id=?')->execute([$id]);
+            db()->prepare('DELETE FROM passkeys WHERE user_id=?')->execute([$id]);
             activity('ریست ورود دومرحله‌ای ' . $u['username'], $u['account']);
             break;
         case 'delete':
+            db()->prepare('DELETE FROM passkeys WHERE user_id=?')->execute([$id]);
             db()->prepare('DELETE FROM users WHERE id=?')->execute([$id]);
             activity('حذف کاربر پنل ' . $u['username'], $u['account']);
             break;

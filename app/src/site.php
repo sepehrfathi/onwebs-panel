@@ -37,6 +37,9 @@ function site_route(string $acct, string $base, string $sub, bool $isOwner): voi
         case '/terminal':
             if (!plan_allows(account_info($acct), 'terminal')) { flash('error', 'ترمینال برای این اکانت باز نیست؛ اگر لازم دارید از مدیر سرور بخواهید.'); redirect($ctx['base'] !== '' ? $ctx['base'] : '/'); }
             $m === 'POST' ? terminal_post($ctx) : terminal_page($ctx);
+        case '/terminal/passkey':
+            if ($m !== 'POST' || !plan_allows(account_info($acct), 'terminal')) break;
+            terminal_passkey($ctx);
     }
 }
 

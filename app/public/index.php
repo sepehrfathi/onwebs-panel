@@ -2,6 +2,7 @@
 // OnWebs Panel — front controller. Owner panel on the "admin" vhost, client panel on the "client" vhost (nginx sets PANEL_ROLE).
 declare(strict_types=1);
 require __DIR__ . '/../src/core.php';
+require __DIR__ . '/../src/webauthn.php';
 require __DIR__ . '/../src/auth.php';
 require __DIR__ . '/../src/owner.php';
 require __DIR__ . '/../src/site.php';
@@ -20,6 +21,8 @@ try {
     // ----- public -----
     if ($path === '/login') { $m === 'POST' ? do_login() : show_login(); }
     if ($path === '/login/2fa') { $m === 'POST' ? do_login_2fa() : show_login_2fa(); }
+    if ($path === '/login/passkey' && $m === 'POST') passkey_login();
+    if ($path === '/login/2fa/passkey' && $m === 'POST') passkey_2fa();
     if ($path === '/logout' && $m === 'POST') do_logout();
     if ($path === '/healthz') { header('Content-Type: text/plain'); exit('ok'); }
     if ($path === '/brand.css') {
@@ -37,6 +40,7 @@ try {
     if ($path === '/security') show_security();
     if ($path === '/security/password' && $m === 'POST') do_change_password();
     if ($path === '/security/2fa' && $m === 'POST') do_2fa();
+    if ($path === '/security/passkey' && $m === 'POST') do_passkey();
 
     if (role() === 'admin') {
         if ($path === '/') owner_dashboard();

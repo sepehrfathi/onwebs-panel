@@ -295,3 +295,13 @@ td details[open] .stack{position:absolute;left:0;z-index:4;min-width:260px;backg
 .sw-item[hidden]{display:none}
 .sw-back{display:block;margin:.6rem .2rem 0;padding:.45rem .7rem;border-radius:10px;background:var(--bg);font-size:.85rem;text-decoration:none}
 .side{overflow-y:auto}
+/* passkeys */
+.auth .stack-form{display:flex;flex-direction:column;gap:.2rem}
+.or{display:flex;align-items:center;gap:.6rem;color:var(--muted);font-size:.8rem;margin:1rem 0}
+.or::before,.or::after{content:"";flex:1;border-top:1px solid var(--line)}
+.pk-btn{display:inline-flex;align-items:center;justify-content:center;gap:.45rem}
+.pk-btn .ic{width:18px;height:18px}
+.pk-msg{color:var(--bad);margin:.5rem 0 0}
+.pk-add{border-top:1px solid var(--line);margin-top:1rem;padding-top:.6rem}
+.pk-add .row{gap:.8rem;flex-wrap:wrap}.pk-add label{flex:1 1 220px}
+.passkeys td .ic{width:16px;height:16px;vertical-align:-3px;color:var(--brand)}

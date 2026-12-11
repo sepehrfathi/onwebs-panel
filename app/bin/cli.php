@@ -25,6 +25,7 @@ if ($cmd === 'create-owner') {
 }
 if ($cmd === 'reset-2fa') {
     db()->prepare('UPDATE users SET totp_secret=NULL, totp_enabled=0, totp_last=0 WHERE username=?')->execute([$user]);
+    db()->prepare('DELETE FROM passkeys WHERE user_id=(SELECT id FROM users WHERE username=?)')->execute([$user]);
     echo "2fa reset for $user\n";
     exit(0);
 }
