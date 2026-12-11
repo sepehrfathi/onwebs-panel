@@ -105,6 +105,28 @@ function nice_max(float $v): float {
 }
 
 /** Tiny inline sparkline. */
+/** Small area chart for a list row or card; empty series draw a flat baseline so rows line up. */
+function row_spark(?array $vals, int $cls = 1, ?float $max = null, string $extra = '', string $tip = ''): string {
+    $vals = array_values(array_map('floatval', $vals ?? []));
+    if (count($vals) < 2) $vals = [0, 0];
+    $max = $max ?: (max($vals) ?: 1);
+    $n = count($vals); $d = '';
+    foreach ($vals as $i => $v) $d .= ($i ? 'L' : 'M') . round($i / ($n - 1) * 200, 1) . ' ' . round(46 - min(1, $v / $max) * 42, 1);
+    return '<svg class="rspark ' . $extra . '" viewBox="0 0 200 48" preserveAspectRatio="none" role="img">' . ($tip !== '' ? '<title>' . h($tip) . '</title>' : '')
+        . '<path class="a' . $cls . '" d="' . $d . 'L200 48L0 48Z"/><path class="s' . $cls . '" d="' . $d . '"/></svg>';
+}
+
+/** Trend arrow comparing the second half of a series with the first half. */
+function trend(?array $vals): string {
+    $vals = $vals ?? []; $n = count($vals);
+    if ($n < 4) return '';
+    $a = array_sum(array_slice($vals, 0, intdiv($n, 2))); $b = array_sum(array_slice($vals, intdiv($n, 2)));
+    if ($a == 0) return $b > 0 ? '<span class="trend up">▲ تازه</span>' : '';
+    $p = ($b - $a) / $a * 100;
+    if (abs($p) < 5) return '<span class="trend">≈</span>';
+    return '<span class="trend ' . ($p > 0 ? 'up' : 'down') . '">' . ($p > 0 ? '▲ ' : '▼ ') . fa(number_format(abs($p), 0)) . '٪</span>';
+}
+
 function spark_svg(array $vals, int $cls = 1, ?float $max = null): string {
     $vals = array_values(array_filter($vals, fn($v) => $v !== null));
     if (count($vals) < 2) return '';

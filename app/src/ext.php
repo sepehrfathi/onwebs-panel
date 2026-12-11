@@ -11,8 +11,9 @@ function cur_range(): string {
 function owner_reports(): never {
     $r = cur_range();
     $m = helper('metrics.sys', ['range' => $r]);
+    try { $mx = helper('metrics.rows', ['range' => in_array($r, ['24h'], true) ? '24h' : '7d']); } catch (HelperError) { $mx = null; }
     render('owner_reports', ['title' => 'گزارش‌ها و پیش‌بینی مصرف', 'nav' => 'reports', 'm' => $m, 'range' => $r,
-        'accounts' => helper('acct.list'), 'verdict' => capacity_verdict($m)]);
+        'accounts' => helper('acct.list'), 'verdict' => capacity_verdict($m), 'mx' => $mx]);
 }
 
 /** Plain-language capacity assessment from the collected numbers: [[level, text], ...] */
@@ -78,7 +79,10 @@ function owner_plans_post(): never {
 // ---------- URL manager (all sites; owner sees every account, client only their own) ----------
 function urls_page(array $ctx): never {
     $rows = helper('url.list', $ctx['acct'] === '*' ? [] : ['user' => $ctx['acct']]);
-    $vars = ['rows' => $rows, 'filter' => q('f')];
+    $rng = q('range') === '7d' ? '7d' : '24h';
+    try { $mx = helper('metrics.rows', ['range' => $rng] + ($ctx['acct'] === '*' ? [] : ['user' => $ctx['acct']])); } catch (HelperError) { $mx = null; }
+    $vars = ['rows' => $rows, 'filter' => q('f'), 'mx' => $mx, 'rng' => $rng,
+             'vmode' => q('view') === 'table' ? 'table' : 'cards', 'sort' => in_array(q('sort'), ['visits', 'az', 'attn'], true) ? q('sort') : 'visits'];
     if ($ctx['acct'] === '*') render('urls', $vars + ['title' => 'URL Manager — همه‌ی دامنه‌ها و سرویس‌ها', 'nav' => 'urls', 'base' => '', 'isOwner' => true, 'acct' => '*', 'global' => true]);
     site_render($ctx, 'urls', 'urls', 'URL Manager', $vars + ['global' => false]);
 }
@@ -285,3 +289,80 @@ function plan_allows(array $a, string $what): bool {
     if ($what === 'node') return !$p || !empty($p['node']);
     return true;
 }
+
+
+// ---------- CSV export (whole server for the owner, one account / one domain for anyone with access) ----------
+function csv_send(string $name, array $head, array $rows): never {
+    header('Content-Type: text/csv; charset=utf-8');
+    header('Content-Disposition: attachment; filename="' . preg_replace('/[^A-Za-z0-9._-]/', '_', $name) . '.csv"');
+    header('Cache-Control: no-store');
+    $o = fopen('php://output', 'w');
+    fwrite($o, "\xEF\xBB\xBF");   // BOM so Excel opens Persian text correctly
+    fputcsv($o, $head, ',', '"', '');
+    foreach ($rows as $r) fputcsv($o, array_map(fn($v) => is_float($v) ? round($v, 2) : $v, $r), ',', '"', '');
+    fclose($o);
+    exit;
+}
+
+function mb_(?float $b): ?float { return $b === null ? null : round($b / 1048576, 1); }
+
+function export_csv_page(array $ctx): never {
+    $r = cur_range();
+    $what = q('what');
+    $stamp = date('Ymd-Hi');
+    if ($ctx['acct'] === '*') {   // owner, whole server
+        if (role() !== 'admin') throw new HelperError('دسترسی ندارید.');
+        $m = helper('metrics.sys', ['range' => $r]);
+        switch ($what) {
+            case 'summary':
+                $rows = []; $T = [0, 0, 0];
+                foreach (helper('acct.list') as $u => $a) {
+                    $x = $m['accts'][$u] ?? [];
+                    $rows[] = [$u, $a['label'] ?? $u, $a['plan_info']['name'] ?? '', count($a['domains']), (int)($x['pv'] ?? 0), (int)($x['bytes'] ?? 0), mb_((float)($x['bytes'] ?? 0)),
+                               $x['cpu_avg'] ?? null, mb_($x['mem_avg'] ?? null), mb_($x['mem'] ?? null), mb_($x['disk'] ?? $a['disk_used'] ?? null), mb_($a['disk_total'] ?? null)];
+                    $T[0] += (int)($x['pv'] ?? 0); $T[1] += (int)($x['bytes'] ?? 0); $T[2] += count($a['domains']);
+                }
+                $rows[] = ['جمع', '', '', $T[2], $T[0], $T[1], mb_((float)$T[1]), '', '', '', '', ''];
+                csv_send("onwebs-summary-$r-$stamp", ['اکانت', 'نام', 'پکیج', 'تعداد دامنه', 'بازدید صفحه', 'ترافیک (بایت)', 'ترافیک (مگابایت)', 'CPU میانگین (%)', 'رم میانگین (MB)', 'رم الان (MB)', 'دیسک (MB)', 'سقف دیسک (MB)'], $rows);
+            case 'sites':
+                csv_send("onwebs-sites-$r-$stamp", ['دامنه', 'اکانت', 'بازدید صفحه', 'بازدیدکننده', 'درخواست', 'ترافیک (بایت)', 'ترافیک (مگابایت)', 'خطای 5xx'],
+                    array_map(fn($s) => [$s['host'], $s['acct'], (int)$s['pv'], (int)$s['uv'], (int)$s['req'], (int)$s['bytes'], mb_((float)$s['bytes']), (int)$s['s5']], $m['sites']));
+            case 'services':
+                csv_send("onwebs-services-$r-$stamp", ['سرویس', 'CPU الان (%)', 'CPU میانگین (%)', 'رم الان (MB)', 'رم میانگین (MB)', 'بیشینه‌ی رم (MB)'],
+                    array_map(fn($s) => [$s['unit'], $s['cpu'], $s['cpu_avg'] ?? null, mb_($s['mem']), mb_($s['mem_avg'] ?? null), mb_($s['mem_max'] ?? null)], $m['units']));
+            case 'sys':
+                csv_send("onwebs-server-$r-$stamp", ['زمان', 'تاریخ شمسی', 'CPU (%)', 'load', 'رم (MB)', 'سواپ (MB)', 'دیسک (MB)', 'دریافت شبکه (B/s)', 'ارسال شبکه (B/s)', 'خواندن دیسک (B/s)', 'نوشتن دیسک (B/s)'],
+                    array_map(fn($x) => [date('Y-m-d H:i', (int)$x[0]), jdate((int)$x[0]), $x[1], $x[2], mb_($x[3]), mb_($x[5]), mb_($x[6]), $x[8], $x[9], $x[10], $x[11]], $m['sys']));
+            case 'urls':
+                export_urls(helper('url.list'), $r, "onwebs-urls-$stamp");
+        }
+        throw new HelperError('نوع خروجی نامعتبر است.');
+    }
+    $u = $ctx['acct'];
+    switch ($what) {
+        case 'account': case 'host':
+            $host = $what === 'host' ? q('host') : '';
+            $m = helper('metrics.acct', ['user' => $u, 'range' => $r] + ($host !== '' ? ['host' => $host] : []));
+            $rows = array_map(fn($d) => [$d[0], $host !== '' ? $host : 'همه‌ی دامنه‌ها', (int)$d[1], (int)$d[2], (int)$d[3], (int)$d[4], mb_((float)$d[4]), (int)$d[5], (int)$d[6], (int)$d[7], (int)$d[8]], $m['days']);
+            if ($host === '') foreach ($m['per'] as $p) $rows[] = ['جمع بازه', $p[0], (int)$p[1], (int)$p[2], (int)$p[3], (int)$p[4], mb_((float)$p[4]), '', '', (int)$p[5], ''];
+            foreach (['p' => 'صفحه', 'r' => 'ارجاع‌دهنده', 'b' => 'مرورگر', 'n' => '404'] as $k => $l)
+                foreach ($m['tops'][$k] ?? [] as $x) $rows[] = ['پربازدیدترین ' . $l, $x[0], (int)$x[1], '', '', '', '', '', '', '', ''];
+            csv_send(($host !== '' ? $host : $u) . "-$r-$stamp", ['روز', 'دامنه', 'بازدید صفحه', 'بازدیدکننده', 'درخواست', 'ترافیک (بایت)', 'ترافیک (مگابایت)', 'ربات', 'خطای 4xx', 'خطای 5xx', 'موبایل'], $rows);
+        case 'urls':
+            export_urls(helper('url.list', ['user' => $u]), $r === '24h' ? '24h' : '7d', "$u-urls-$stamp", $u);
+    }
+    throw new HelperError('نوع خروجی نامعتبر است.');
+}
+
+function export_urls(array $rows, string $r, string $name, ?string $u = null): never {
+    $mx = helper('metrics.rows', ['range' => $r === '24h' ? '24h' : '7d'] + ($u ? ['user' => $u] : []));
+    $out = [];
+    foreach ($rows as $x) {
+        if (!empty($x['trashed'])) continue;
+        $t = $mx['host_tot'][$x['domain']] ?? [0, 0, 0, 0];
+        $out[] = [$x['domain'], $x['acct'], $x['type'] === 'node' ? 'Node.js' : 'PHP ' . ($x['php'] ?? ''), $x['state'] ?? '', $x['port'] ?? '', $x['folder'] ?? '',
+                  $x['dns_ok'] ? 'این سرور' : implode(' ', $x['dns'] ?? []), $x['ssl']['days'] ?? '', $x['ssl']['expires'] ?? '', $t[0], $t[1], $t[2], mb_((float)$t[2]), $t[3]];
+    }
+    csv_send($name, ['دامنه', 'اکانت', 'سرویس', 'وضعیت', 'پورت', 'پوشه', 'DNS', 'روز تا انقضای SSL', 'انقضای SSL', 'بازدید صفحه (' . $mx['range'] . ')', 'درخواست', 'ترافیک (بایت)', 'ترافیک (مگابایت)', 'خطای 5xx'], $out);
+}
+

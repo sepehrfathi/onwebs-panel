@@ -2,7 +2,7 @@
 // OnWebs Panel — core: config, storage, sessions, CSRF, auth, TOTP, root-helper client, formatting.
 declare(strict_types=1);
 
-const PANEL_VERSION = '1.1.0';
+const PANEL_VERSION = '1.2.0';
 const PANEL_STATE = '/var/lib/onwebs-panel';
 const PANEL_DB = PANEL_STATE . '/panel.db';
 const PANEL_XFER = PANEL_STATE . '/xfer';

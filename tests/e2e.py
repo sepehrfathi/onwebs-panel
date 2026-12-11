@@ -268,6 +268,28 @@ def v11(a, c, secret):
     st, body = a.get('/')
     check('dashboard sparklines', 'class="spark"' in body or 'گزارش کامل' in body)
 
+    print('== v1.2: row charts, exports, switcher')
+    st, body = a.get('/urls')
+    check('URL manager cards with charts', 'class="ucard' in body and 'class="rspark' in body and 'class="hero"' in body)
+    st, body = a.get('/urls?view=table&sort=az&range=7d')
+    check('URL manager table view', '<table' in body and TD in body)
+    st, hd, data = a.req('GET', '/export?what=summary&range=24h', raw=True)
+    txt = data.decode('utf-8', 'replace')
+    check('owner export: whole-server CSV', st == 200 and 'text/csv' in hd.get('content-type', '') and TA in txt and 'جمع' in txt, (st, hd.get('content-type'), txt[:120]))
+    for w in ('sites', 'services', 'sys', 'urls'):
+        st, hd, data = a.req('GET', '/export?what=%s&range=7d' % w, raw=True)
+        check('owner export: ' + w, st == 200 and 'text/csv' in hd.get('content-type', ''), st)
+    st, hd, data = c.req('GET', '/export?what=host&range=24h&host=' + TD, raw=True)
+    check('client export: own domain', st == 200 and 'text/csv' in hd.get('content-type', ''), st)
+    st, hd, data = c.req('GET', '/export?what=host&range=24h&host=' + OD, raw=True)
+    check('client export: other domain refused', 'text/csv' not in hd.get('content-type', ''), st)
+    st, hd, data = c.req('GET', '/export?what=summary', raw=True)
+    check('client export: no whole-server data', 'text/csv' not in hd.get('content-type', '') and OD.encode() not in data, st)
+    st, body = a.get('/account/' + TA + '/files')
+    check('switcher shows account workspace', 'class="switcher"' in body and 'href="/account/%s/terminal"' % TA in body and 'بازگشت به مدیریت سرور' in body)
+    st, body = a.get('/')
+    check('dashboard hero + account charts', 'class="hero"' in body and 'rspark mini' in body)
+
     print('== plans & limits')
     n_db = len(helper('db.list', {'user': TA})['data']['databases'])
     st, body = a.post('/plans', {'do': 'save', 'slug': 'ze2e', 'name': 'پکیج تست', 'price': '', 'disk_gb': '2', 'ram_mb': '512', 'cpu_pct': '50',

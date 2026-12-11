@@ -2062,6 +2062,61 @@ def op_metrics_spark(args, actor):
         c.close()
 
 
+def op_metrics_rows(args, actor):
+    """Small per-row series for list pages: visits per domain, CPU/RAM per account and per service (zero-filled buckets)."""
+    rng = args.get('range') or '24h'
+    if rng not in ('24h', '7d'):
+        raise Bad('invalid range')
+    span, bucket, res = (86400, 3600, 0) if rng == '24h' else (7 * 86400, 4 * 3600, 1)
+    only = args.get('user')
+    accts = reg()['accounts']
+    if only:
+        acct(args)
+        accts = {only: accts[only]}
+    hosts = {d['name'] for a in accts.values() for d in a['domains']}
+    units = {d['unit'] for a in accts.values() for d in a['domains'] if d.get('unit')}
+    now = int(time.time())
+    first = (now - span) // bucket * bucket
+    keys = list(range(first + bucket, now // bucket * bucket + bucket, bucket))
+    idx = {k: i for i, k in enumerate(keys)}
+
+    def fill(rows, pick):
+        out = {}
+        for r in rows:
+            i = idx.get(r[0])
+            if i is None:
+                continue
+            for name, v in pick(r):
+                out.setdefault(name, [0] * len(keys))[i] = v or 0
+        return out
+    c = mdb()
+    try:
+        since = keys[0]
+        w = c.execute('SELECT (ts/?)*? b, host, SUM(pv), SUM(req), SUM(bytes), SUM(s5) FROM web WHERE r=? AND ts>=? GROUP BY b, host', (bucket, bucket, res, since)).fetchall()
+        w = [r for r in w if r[1] in hosts]
+        pv = fill(w, lambda r: [(r[1], r[2])])
+        tot = {}
+        for r in w:
+            x = tot.setdefault(r[1], [0, 0, 0, 0])
+            for j in range(4):
+                x[j] += r[2 + j] or 0
+        a = c.execute('SELECT (ts/?)*? b, name, AVG(cpu), AVG(mem) FROM acct WHERE r=? AND ts>=? GROUP BY b, name', (bucket, bucket, res, since)).fetchall()
+        a = [r for r in a if r[1] in accts]
+        u = c.execute('SELECT (ts/?)*? b, name, AVG(cpu), AVG(mem) FROM unit WHERE r=? AND ts>=? GROUP BY b, name', (bucket, bucket, res, since)).fetchall()
+        u = [r for r in u if r[1] in units or not only]
+        last = {}
+        for tbl, names in (('acct', accts), ('unit', units)):
+            for name, cpu, mem in c.execute('SELECT name, cpu, mem FROM %s WHERE r=0 AND ts=(SELECT MAX(ts) FROM %s WHERE r=0)' % (tbl, tbl)):
+                if name in names or (tbl == 'unit' and not only):
+                    last[tbl + ':' + name] = [round(cpu or 0, 2), mem or 0]
+        return {'range': rng, 'bucket': bucket, 'n': len(keys), 'hosts': pv, 'host_tot': tot,
+                'acct_cpu': fill(a, lambda r: [(r[1], round(r[2] or 0, 2))]), 'acct_mem': fill(a, lambda r: [(r[1], int(r[3] or 0))]),
+                'unit_cpu': fill(u, lambda r: [(r[1], round(r[2] or 0, 2))]), 'unit_mem': fill(u, lambda r: [(r[1], int(r[3] or 0))]),
+                'last': last}
+    finally:
+        c.close()
+
+
 # ---------- hosting plans ----------
 PLAN_INT = {'disk_gb': (1, 2000), 'ram_mb': (128, 65536), 'cpu_pct': (10, 3200), 'domains': (1, 500), 'dbs': (0, 500),
             'mailboxes': (0, 5000), 'mail_mb': (10, 102400), 'apps': (0, 50), 'traffic_gb': (0, 100000)}
@@ -3074,7 +3129,7 @@ OPS = {
     'logs.list': op_logs_list, 'logs.read': op_logs_read,
     'backup.list': op_backup_list, 'backup.all': op_backup_all, 'backup.fetch': op_backup_fetch,
     'mail.list': op_mail_list, 'qr.svg': op_qr_svg, 'f2b.status': op_f2b_status, 'f2b.unban': op_f2b_unban,
-    'metrics.sys': op_metrics_sys, 'metrics.acct': op_metrics_acct, 'metrics.spark': op_metrics_spark,
+    'metrics.sys': op_metrics_sys, 'metrics.acct': op_metrics_acct, 'metrics.spark': op_metrics_spark, 'metrics.rows': op_metrics_rows,
     'plan.list': op_plan_list, 'plan.save': op_plan_save, 'plan.delete': op_plan_delete, 'acct.set_plan': op_acct_set_plan,
     'dns.check': op_dns_check,
     'app.list': op_app_list, 'app.get': op_app_get, 'app.create': op_app_create, 'app.action': op_app_action, 'app.env': op_app_env,
@@ -3085,7 +3140,7 @@ OPS = {
     'domain.trash': op_domain_trash, 'domain.restore': op_domain_restore, 'domain.purge': op_domain_purge, 'url.list': op_url_list,
 }
 READONLY = {'audit.tail', 'sys.health', 'acct.list', 'acct.get', 'db.list', 'fs.list', 'fs.read', 'cron.get', 'logs.list', 'logs.read',
-            'backup.list', 'backup.all', 'mail.list', 'qr.svg', 'f2b.status', 'metrics.sys', 'metrics.acct', 'metrics.spark',
+            'backup.list', 'backup.all', 'mail.list', 'qr.svg', 'f2b.status', 'metrics.sys', 'metrics.acct', 'metrics.spark', 'metrics.rows',
             'plan.list', 'dns.check', 'app.list', 'app.get', 'cache.list', 'term.sessions', 'trash.list', 'url.list'}
 NOLOCK = {'app.npm', 'cache.clear', 'trash.purge'}   # long-running, touch only the account's own files: don't block other ops
 

@@ -30,6 +30,14 @@ Owner panel on one hostname, client panel on another; every privileged action go
 
 **v1.1 (English):** usage charts and capacity forecast; per-domain visit analytics from nginx logs; hosting plans enforced with systemd slices; URL Manager; two-step delete with Trash; Node.js apps as hardened systemd units; cache management; web terminal (xterm.js, runs as the account user behind a fresh TOTP code, one-time ticket, idle timeout, recorded).
 
+### نسخه‌ی ۱.۲ / Version 1.2
+- نمای کارتی URL Manager با نمودار کوچک بازدید جلوی هر دامنه، بنر خلاصه (بازدید، ترافیک، موارد نیازمند توجه)، مرتب‌سازی و جستجو.
+- نمودار رم و بازدید جلوی هر اکانت و هر سرویس در داشبورد و گزارش‌ها.
+- خروجی CSV (سازگار با اکسل): کل سرور، سایت‌ها، سرویس‌ها، سری زمانی سرور، و جدا برای هر اکانت و هر دامنه.
+- سوییچر اکانت در منوی کناری: مدیر با یک کلیک وارد پنل هر مشتری می‌شود و برمی‌گردد.
+
+**v1.2 (English):** card-style URL Manager with a per-domain sparkline, per-account and per-service charts, CSV export (whole server / per account / per domain), and a sidebar workspace switcher for jumping into any client's panel.
+
 ## امنیت / Security model
 - The PHP app runs as its own unprivileged user in its own PHP-FPM pool (`open_basedir`, `exec`-family disabled, no URL fopen). It never runs as root.
 - Privileged work goes to `helper/paneld.py` over a Unix socket (systemd socket activation, `SO_PEERCRED` check). Strict allowlist of operations, regex validation of every argument, a global lock, audit log with secrets redacted, and every config file is copied to `/root/rollback/panel/<time>/` before it is changed.
@@ -68,7 +76,7 @@ Root CLI: `sudo onwebs-panelctl <op> '<json args>'` calls the helper directly; `
 - Email tab: put the mail API token at `/etc/onwebs-mail/api/onwebs-panel.token` (root:onwebs-panel 0640). Each client call is scoped to that account's `mail_domains`.
 
 ## تست / Tests
-`tests/e2e.py` is a full end-to-end test (about 150 checks: login, 2FA, CSRF, account lifecycle, isolation and escape attempts, files, trash, URL manager, plans and limits, Node apps, caches, reports, web terminal, databases, cron, email, rate limits). It creates a throwaway account and cleans up after itself. Run it as root on the server after copying `tests/e2e.local.example.json` to `tests/e2e.local.json` and filling in an existing account to test isolation against:
+`tests/e2e.py` is a full end-to-end test (about 165 checks: login, 2FA, CSRF, account lifecycle, isolation and escape attempts, files, trash, URL manager, plans and limits, Node apps, caches, reports, web terminal, databases, cron, email, rate limits). It creates a throwaway account and cleans up after itself. Run it as root on the server after copying `tests/e2e.local.example.json` to `tests/e2e.local.json` and filling in an existing account to test isolation against:
 ```bash
 sudo python3 -I tests/e2e.py
 ```

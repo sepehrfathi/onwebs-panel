@@ -31,6 +31,7 @@ function site_route(string $acct, string $base, string $sub, bool $isOwner): voi
         case '/urls': $m === 'POST' ? urls_post($ctx) : urls_page($ctx);
         case '/trash': $m === 'POST' ? trash_post($ctx) : trash_page($ctx);
         case '/usage': usage_page($ctx);
+        case '/export': export_csv_page($ctx);
         case '/apps': $m === 'POST' ? apps_post($ctx) : apps_page($ctx);
         case '/cache': $m === 'POST' ? cache_post($ctx) : cache_page($ctx);
         case '/terminal':

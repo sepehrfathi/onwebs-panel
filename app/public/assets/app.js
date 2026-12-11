@@ -26,3 +26,24 @@ document.addEventListener('change', function (e) {
   var s = e.target.closest('[data-autosubmit]');
   if (s && s.form) s.form.submit();
 });
+// live filter (account switcher search)
+document.addEventListener('input', function (e) {
+  var f = e.target.closest('[data-filter]');
+  if (!f) return;
+  var q = f.value.trim().toLowerCase();
+  document.querySelectorAll(f.getAttribute('data-filter')).forEach(function (a) {
+    var k = a.getAttribute('data-k');
+    if (k !== null) a.hidden = q !== '' && k.indexOf(q) < 0;
+  });
+});
+// close open dropdowns (switcher, card actions) when clicking elsewhere
+document.addEventListener('click', function (e) {
+  document.querySelectorAll('details.switcher[open], details.acts-menu[open]').forEach(function (d) {
+    if (!d.contains(e.target)) d.removeAttribute('open');
+  });
+});
+document.addEventListener('toggle', function (e) {
+  if (e.target.matches && e.target.matches('details.switcher') && e.target.open) {
+    var s = e.target.querySelector('.sw-search'); if (s) s.focus();
+  }
+}, true);

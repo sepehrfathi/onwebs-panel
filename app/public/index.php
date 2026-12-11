@@ -47,6 +47,7 @@ try {
         if ($path === '/settings') { $m === 'POST' ? owner_settings_post() : owner_settings(); }
         if ($path === '/svc' && $m === 'POST') owner_svc_post();
         if ($path === '/reports') owner_reports();
+        if ($path === '/export') export_csv_page(['acct' => '*', 'base' => '', 'isOwner' => true]);
         if ($path === '/plans') { $m === 'POST' ? owner_plans_post() : owner_plans(); }
         if ($path === '/urls') { $ctx = ['acct' => '*', 'base' => '', 'isOwner' => true]; $m === 'POST' ? urls_post($ctx) : urls_page($ctx); }
         if (preg_match('#^/account/([a-z][a-z0-9]{2,15})(/.*)?$#', $path, $mm)) {

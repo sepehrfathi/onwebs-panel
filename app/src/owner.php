@@ -6,7 +6,8 @@ function owner_dashboard(): never {
     $health = helper('sys.health');
     $accounts = helper('acct.list');
     try { $spark = helper('metrics.spark'); } catch (HelperError) { $spark = null; }
-    render('owner_dashboard', ['title' => 'داشبورد', 'nav' => 'home', 'health' => $health, 'accounts' => $accounts, 'spark' => $spark]);
+    try { $mx = helper('metrics.rows', ['range' => '24h']); } catch (HelperError) { $mx = null; }
+    render('owner_dashboard', ['title' => 'داشبورد', 'nav' => 'home', 'health' => $health, 'accounts' => $accounts, 'spark' => $spark, 'mx' => $mx]);
 }
 
 function owner_new_account(): never {
@@ -22,7 +23,7 @@ function owner_create_account(): never {
         'php' => post('php', '8.3'),
         'plan' => post('plan'),
     ];
-    helper('acct.create', $args);
+    helper('acct.create', $args); unset($_SESSION['acct_nav']);
     activity('ساخت اکانت ' . $args['user'] . ' برای ' . $args['domain'], $args['user']);
     $msg = 'اکانت ' . $args['user'] . ' ساخته شد.';
     if (post('make_login') === '1') {
@@ -64,7 +65,7 @@ function owner_account_post(string $acct): never {
             flash('ok', 'اکانت دوباره فعال شد.');
             break;
         case 'delete':
-            helper('acct.delete', ['user' => $acct, 'confirm' => post('confirm')]);
+            helper('acct.delete', ['user' => $acct, 'confirm' => post('confirm')]); unset($_SESSION['acct_nav']);
             db()->prepare("UPDATE users SET disabled=1 WHERE role='client' AND account=?")->execute([$acct]);
             activity('حذف (terminate) اکانت', $acct);
             flash('ok', 'اکانت ' . $acct . ' حذف شد. دیسک و آخرین دیتابیس‌ها در ‎/var/lib/volumes/deleted‎ نگه داشته شد.');

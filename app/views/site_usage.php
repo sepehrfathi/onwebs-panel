@@ -12,7 +12,8 @@ $hostQ = $host !== '' ? '&host=' . rawurlencode($host) : '';
   <form method="get" action="<?= h($u) ?>" class="row inline"><input type="hidden" name="range" value="<?= h($range) ?>">
     <select name="host" class="short ltr" data-autosubmit><option value="">همه‌ی دامنه‌ها</option>
       <?php foreach ($m['hosts'] as $hh): ?><option value="<?= h($hh) ?>" <?= $hh === $host ? 'selected' : '' ?>><?= h($hh) ?></option><?php endforeach; ?></select>
-    <button class="btn small">نمایش</button></form>
+    <button class="btn small">نمایش</button>
+    <a class="btn small" href="<?= h($base . '/export?what=' . ($host !== '' ? 'host' : 'account') . '&range=' . $range . $hostQ) ?>">⬇ خروجی CSV<?= $host !== '' ? ' این دامنه' : ' اکانت' ?></a></form>
 </div>
 
 <div class="stats">
