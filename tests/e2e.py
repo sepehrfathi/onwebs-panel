@@ -416,6 +416,10 @@ def v11(a, c, secret):
                         '--resolve', TD + ':80:127.0.0.1', 'http://%s/zapp/?q=%d' % (TD, i)])
 
     print('== reports & usage')
+    nt = helper('metrics.net')['data']
+    check('server traffic: totals and windows', all(k in nt for k in ('h24', 'd7', 'd30', 'days', 'since')) and nt['ifaces'] and 'lo' not in nt['ifaces'], (nt.get('ifaces'), nt.get('err')))
+    st, body = a.get('/')
+    check('dashboard shows server traffic + Jalali month', st == 200 and 'ترافیک کل سرور' in body and 'این ماه' in body and 'ماه‌های شمسی' in body)
     for i in range(3):
         subprocess.run(['curl', '-s', '-o', '/dev/null', '-A', 'Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0 Safari/537.36', '-e', 'https://www.google.com/',
                         '--resolve', TD + ':80:127.0.0.1', 'http://%s/?p=%d' % (TD, i)])

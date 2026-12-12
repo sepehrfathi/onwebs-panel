@@ -30,6 +30,10 @@ Owner panel on one hostname, client panel on another; every privileged action go
 
 - **زیرسرویس‌ها:** اپ‌های جدایی که در زیرپوشه‌ی یک دامنه هستند (مثل `example.com/app/login`) خودکار پیدا می‌شوند و در URL Manager کارت جدا، لینک صفحه‌ی ورود، بازدید و ترافیک جدا دارند؛ می‌شود اسم و صفحه‌ی ورود را عوض کرد، مخفی کرد یا زیرپوشه را دستی ثبت کرد.
 
+- **ترافیک کل سرور:** ورودی و خروجی کارت شبکه‌ی عمومی (نه فقط سایت‌ها) با نمودار ۲۴ ساعت، ۷ روز و ۳۰ روز، جمع هر بازه، و جمع هر ماه شمسی از روز ۱ ماه (مرز ماه نیمه‌شب تهران). شمارنده‌ها بعد از ری‌استارت سرور هم درست ادامه می‌دهند.
+
+**v1.5 (English):** whole-server network traffic on the dashboard: RX/TX of the public interfaces (lo, docker, veth, tun… skipped) sampled every minute from /proc/net/dev byte counters (reboot/counter-reset safe), 24h/7d/30d charts with totals, Jalali-month totals counted from day 1 at Tehran midnight; collection start date is shown, nothing before it is invented. Disk-full forecast now uses the median daily change, so one-off jumps don't set the trend.
+
 **v1.4 (English):** sub-folder services: separate apps living in sub-folders of a container domain are detected (index/login page, front-controller probe), listed in the URL Manager as their own cards with entry link, visits and traffic (back-filled from rotated logs, never double-counted in totals); rename, change entry page, hide, or register a folder by hand.
 
 **v1.3 (English):** passkey (WebAuthn) sign-in: password-less login, passkey as the second step after the password, passkey to unlock the web terminal; up to 3 named passkeys per user on the security page (adding one needs the current password); passkey failures feed the fail2ban jail.

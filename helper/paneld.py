@@ -1599,6 +1599,8 @@ def mdb():
     CREATE TABLE IF NOT EXISTS vis(day TEXT, host TEXT, h TEXT, PRIMARY KEY(day, host, h));
     CREATE TABLE IF NOT EXISTS top(day TEXT, host TEXT, kind TEXT, k TEXT, n INTEGER, PRIMARY KEY(day, host, kind, k));
     CREATE TABLE IF NOT EXISTS state(k TEXT PRIMARY KEY, v TEXT);
+    CREATE TABLE IF NOT EXISTS net(ts INTEGER, r INTEGER, rx INTEGER DEFAULT 0, tx INTEGER DEFAULT 0, PRIMARY KEY(r, ts));
+    CREATE TABLE IF NOT EXISTS netday(day TEXT PRIMARY KEY, rx INTEGER DEFAULT 0, tx INTEGER DEFAULT 0);
     ''')
     return c
 
@@ -1767,12 +1769,91 @@ def collect():
         st_set(c, 'disk_seen', 1)
     st_set(c, 'prev', cur)
     try:
+        net_sample(c, ts)
+    except Exception as e:
+        st_set(c, 'net_err', '%s: %s' % (type(e).__name__, e))
+    try:
         parse_traffic(c)
     except Exception as e:  # never let a bad log line stop the system metrics
         st_set(c, 'traffic_err', '%s: %s' % (type(e).__name__, e))
     rollup(c, ts)
     c.commit()
     c.close()
+
+
+# ---------- whole-server network traffic (public interfaces, byte counters, survives reboots) ----------
+NET_SKIP = re.compile(r'^(lo|docker\d*|veth.*|br-.*|virbr.*|tun.*|tap.*|wg.*|dummy.*|cni.*|flannel.*|kube.*|lxc.*|vnet.*)$')
+
+
+def net_counters():
+    out = {}
+    for l in open('/proc/net/dev').readlines()[2:]:
+        name, data = l.split(':', 1)
+        name = name.strip()
+        if NET_SKIP.match(name):
+            continue
+        d = data.split()
+        out[name] = [int(d[0]), int(d[8])]
+    return out
+
+
+def local_hour(ts):
+    off = time.localtime(ts).tm_gmtoff
+    return (ts + off) // 3600 * 3600 - off
+
+
+def net_add(c, ts, rx, tx):
+    c.execute('INSERT INTO net(ts, r, rx, tx) VALUES(?,0,?,?) ON CONFLICT(r, ts) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx', (ts, rx, tx))
+    c.execute('INSERT INTO net(ts, r, rx, tx) VALUES(?,1,?,?) ON CONFLICT(r, ts) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx', (local_hour(ts), rx, tx))
+    c.execute('INSERT INTO netday(day, rx, tx) VALUES(?,?,?) ON CONFLICT(day) DO UPDATE SET rx=rx+excluded.rx, tx=tx+excluded.tx',
+              (time.strftime('%Y-%m-%d', time.localtime(ts)), rx, tx))
+
+
+def net_backfill(c, before):
+    """Once: turn the per-minute rate samples the panel already kept (sys.rx/tx, bytes/s) into byte totals."""
+    first_min = c.execute('SELECT MIN(ts) FROM sys WHERE r=0').fetchone()[0] or before
+    rows = [(t, rx * 3600, tx * 3600) for t, rx, tx in c.execute('SELECT ts, rx, tx FROM sys WHERE r=1 AND ts<? AND rx IS NOT NULL', (first_min // 3600 * 3600,))]
+    rows += [(t, rx * 60, tx * 60) for t, rx, tx in c.execute('SELECT ts, rx, tx FROM sys WHERE r=0 AND ts<? AND rx IS NOT NULL', (before,))]
+    for t, rx, tx in rows:
+        net_add(c, int(t), int(rx), int(tx))
+    return min([r[0] for r in rows], default=before)
+
+
+def net_sample(c, ts):
+    cur = net_counters()
+    prev = st_get(c, 'netc')
+    st_set(c, 'netc', cur)
+    if not st_get(c, 'net_since'):
+        st_set(c, 'net_since', net_backfill(c, ts))
+        return
+    if prev is None:
+        return
+    rx = tx = 0
+    for k, (r_, t_) in cur.items():
+        p = prev.get(k)
+        if p is None:
+            continue   # new interface: start counting from the next sample
+        rx += r_ - p[0] if r_ >= p[0] else r_   # counter reset (reboot, driver reload): count from zero
+        tx += t_ - p[1] if t_ >= p[1] else t_
+    net_add(c, ts, rx, tx)
+
+
+def op_metrics_net(args, actor):
+    c = mdb()
+    try:
+        now = int(time.time())
+        def win(span, bucket, r):
+            rows = [list(x) for x in c.execute('SELECT (ts/?)*? b, SUM(rx), SUM(tx) FROM net WHERE r=? AND ts>=? GROUP BY b ORDER BY b',
+                                               (bucket, bucket, r, now - span))]
+            return {'rows': rows, 'rx': sum(x[1] for x in rows), 'tx': sum(x[2] for x in rows), 'bucket': bucket, 'span': span}
+        days = [list(x) for x in c.execute('SELECT day, rx, tx FROM netday ORDER BY day')]
+        d30 = time.strftime('%Y-%m-%d', time.localtime(now - 29 * 86400))
+        m30 = [[int(time.mktime(time.strptime(d, '%Y-%m-%d'))), rx, tx] for d, rx, tx in days if d >= d30]
+        return {'h24': win(86400, 1800, 0), 'd7': win(7 * 86400, 3 * 3600, 1),
+                'd30': {'rows': m30, 'rx': sum(x[1] for x in m30), 'tx': sum(x[2] for x in m30), 'bucket': 86400, 'span': 30 * 86400},
+                'days': days, 'since': st_get(c, 'net_since'), 'ifaces': sorted(net_counters()), 'err': st_get(c, 'net_err')}
+    finally:
+        c.close()
 
 
 def browser_of(ua):
@@ -1932,6 +2013,7 @@ def rollup(c, ts):
         c.execute('DELETE FROM unit WHERE r=0 AND ts<?', (ts - 3 * 86400,))
         c.execute('DELETE FROM acct WHERE r=0 AND ts<?', (ts - 3 * 86400,))
         c.execute('DELETE FROM web WHERE r=0 AND ts<?', (ts - 3 * 86400,))
+        c.execute('DELETE FROM net WHERE r=0 AND ts<?', (ts - 3 * 86400,))
         for t in ('sys', 'unit', 'acct', 'web'):
             c.execute('DELETE FROM %s WHERE r=1 AND ts<?' % t, (ts - 800 * 86400,))
         yday = time.strftime('%Y-%m-%d', time.localtime(ts - 2 * 86400))
@@ -1978,7 +2060,13 @@ def disk_forecast(rows, total):
     if len(rows) < 3 or not total:
         return None
     span_h = (rows[-1][0] - rows[0][0]) / 3600
-    slope = linfit([(t / 86400, v) for t, v in rows])   # bytes/day
+    gaps = [rows[i + 1][0] - rows[i][0] for i in range(len(rows) - 1)]
+    if len(rows) >= 4 and min(gaps) >= 20 * 3600:
+        # daily points: median day-to-day change, so one-off jumps (a migration copy, a big cleanup) don't set the trend
+        d = sorted((rows[i + 1][1] - rows[i][1]) / (gaps[i] / 86400) for i in range(len(gaps)))
+        slope = d[len(d) // 2] if len(d) % 2 else (d[len(d) // 2 - 1] + d[len(d) // 2]) / 2
+    else:
+        slope = linfit([(t / 86400, v) for t, v in rows])   # bytes/day
     used = rows[-1][1]
     out = {'used': used, 'total': total, 'per_day': slope, 'span_h': round(span_h, 1), 'confidence': 'high' if span_h >= 24 * 7 else ('mid' if span_h >= 48 else 'low')}
     if slope and slope > 1024 * 1024:   # growing more than 1 MB/day
@@ -3360,7 +3448,7 @@ OPS = {
     'logs.list': op_logs_list, 'logs.read': op_logs_read,
     'backup.list': op_backup_list, 'backup.all': op_backup_all, 'backup.fetch': op_backup_fetch,
     'mail.list': op_mail_list, 'qr.svg': op_qr_svg, 'f2b.status': op_f2b_status, 'f2b.unban': op_f2b_unban,
-    'metrics.sys': op_metrics_sys, 'metrics.acct': op_metrics_acct, 'metrics.spark': op_metrics_spark, 'metrics.rows': op_metrics_rows,
+    'metrics.sys': op_metrics_sys, 'metrics.net': op_metrics_net, 'metrics.acct': op_metrics_acct, 'metrics.spark': op_metrics_spark, 'metrics.rows': op_metrics_rows,
     'plan.list': op_plan_list, 'plan.save': op_plan_save, 'plan.delete': op_plan_delete, 'acct.set_plan': op_acct_set_plan,
     'dns.check': op_dns_check,
     'app.list': op_app_list, 'app.get': op_app_get, 'app.create': op_app_create, 'app.action': op_app_action, 'app.env': op_app_env,
@@ -3372,7 +3460,7 @@ OPS = {
     'url.sub_set': op_url_sub_set,
 }
 READONLY = {'audit.tail', 'sys.health', 'acct.list', 'acct.get', 'db.list', 'fs.list', 'fs.read', 'cron.get', 'logs.list', 'logs.read',
-            'backup.list', 'backup.all', 'mail.list', 'qr.svg', 'f2b.status', 'metrics.sys', 'metrics.acct', 'metrics.spark', 'metrics.rows',
+            'backup.list', 'backup.all', 'mail.list', 'qr.svg', 'f2b.status', 'metrics.sys', 'metrics.net', 'metrics.acct', 'metrics.spark', 'metrics.rows',
             'plan.list', 'dns.check', 'app.list', 'app.get', 'cache.list', 'term.sessions', 'trash.list', 'url.list'}
 NOLOCK = {'app.npm', 'cache.clear', 'trash.purge'}   # long-running, touch only the account's own files: don't block other ops
 

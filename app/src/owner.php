@@ -7,7 +7,8 @@ function owner_dashboard(): never {
     $accounts = helper('acct.list');
     try { $spark = helper('metrics.spark'); } catch (HelperError) { $spark = null; }
     try { $mx = helper('metrics.rows', ['range' => '24h']); } catch (HelperError) { $mx = null; }
-    render('owner_dashboard', ['title' => 'داشبورد', 'nav' => 'home', 'health' => $health, 'accounts' => $accounts, 'spark' => $spark, 'mx' => $mx]);
+    try { $net = helper('metrics.net'); } catch (HelperError) { $net = null; }
+    render('owner_dashboard', ['title' => 'داشبورد', 'nav' => 'home', 'health' => $health, 'accounts' => $accounts, 'spark' => $spark, 'mx' => $mx, 'net' => $net]);
 }
 
 function owner_new_account(): never {

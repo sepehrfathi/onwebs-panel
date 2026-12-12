@@ -1,13 +1,13 @@
 <?php $memUsed = $health['mem_total'] - $health['mem_avail']; $diskUsed = $health['disk_total'] - $health['disk_free'];
 $mx = $mx ?? null; $td = $spark['today'] ?? null;
-$dayBytes = 0; $dayReq = 0; foreach (($mx['host_tot'] ?? []) as $x_) { $dayReq += $x_[1]; $dayBytes += $x_[2]; }
+$dayBytes = 0; $dayReq = 0; foreach (($mx['host_tot'] ?? []) as $h_ => $x_) { if (str_contains((string)$h_, '/')) continue; $dayReq += $x_[1]; $dayBytes += $x_[2]; }   // sub-service rows are already inside their domain
 $downN = count(array_filter($health['units'], fn($x) => $x['state'] !== 'active')); ?>
 <section class="hero">
   <div class="hero-top"><div><div class="hero-kicker">سلام · <?= h(jdate(time(), false)) ?></div><h2>وضعیت سرور و همه‌ی سایت‌ها در یک نگاه</h2>
     <p><?= fa(count($accounts)) ?> اکانت، <?= fa(array_sum(array_map(fn($a) => count($a['domains']), $accounts))) ?> دامنه و سرویس · <?= $downN ? '<strong>' . fa($downN) . ' سرویس از کار افتاده</strong>' : 'همه‌ی سرویس‌ها فعال‌اند' ?></p></div>
     <div class="row inline"><a class="btn small light" href="/urls">URL Manager</a><a class="btn small light" href="/reports">گزارش کامل</a></div></div>
   <div class="hero-kpis">
-    <div class="kpi"><span>بازدید ۲۴ ساعت</span><b><?= fa(number_format(array_sum(array_map(fn($v) => array_sum($v), $mx['hosts'] ?? [])))) ?></b><small>امروز <?= fa(number_format((int)($td[1] ?? 0))) ?> بازدیدکننده</small></div>
+    <div class="kpi"><span>بازدید ۲۴ ساعت</span><b><?= fa(number_format(array_sum(array_map(fn($v) => array_sum($v), array_filter($mx['hosts'] ?? [], fn($h_) => !str_contains((string)$h_, '/'), ARRAY_FILTER_USE_KEY))))) ?></b><small>امروز <?= fa(number_format((int)($td[1] ?? 0))) ?> بازدیدکننده</small></div>
     <div class="kpi"><span>ترافیک ۲۴ ساعت</span><b><?= size_fa((int)$dayBytes) ?></b><small><?= fa(number_format($dayReq)) ?> درخواست</small></div>
     <div class="kpi"><span>رم سرور</span><b><?= fa(pct($memUsed, $health['mem_total'])) ?>٪</b><small><?= size_fa($memUsed) ?> از <?= size_fa($health['mem_total']) ?></small></div>
     <div class="kpi"><span>دیسک سرور</span><b><?= fa(pct($diskUsed, $health['disk_total'])) ?>٪</b><small><?= size_fa($health['disk_free']) ?> آزاد</small></div>
@@ -36,6 +36,7 @@ $downN = count(array_filter($health['units'], fn($x) => $x['state'] !== 'active'
   </div>
 </div>
 <?php endif; ?>
+<?php if (!empty($net)) require __DIR__ . '/_net.php'; ?>
 <div class="card">
   <div class="row between"><h2>اکانت‌ها و سایت‌ها</h2><a class="btn primary" href="/accounts/new">+ اکانت جدید</a></div>
   <div class="table-wrap"><table>

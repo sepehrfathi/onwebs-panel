@@ -310,3 +310,14 @@ td details[open] .stack{position:absolute;left:0;z-index:4;min-width:260px;backg
 .ucard .sub-url{color:var(--muted);direction:ltr;text-align:right}
 .pill.sub{background:#efeafd;color:#4b3596;border-color:#d9cff7}
 a.pill.sub{text-decoration:none}
+
+/* v1.4: whole-server traffic */
+.net-month{display:grid;grid-template-columns:repeat(auto-fit,minmax(190px,1fr));gap:.8rem;margin:.8rem 0}
+.net-month .kpi{background:var(--bg);border:1px solid var(--line);color:inherit;border-radius:12px;padding:.8rem 1rem;display:flex;flex-direction:column;gap:.15rem}
+.net-month .kpi span{color:var(--muted);font-size:.85rem}
+.net-month .kpi b{font-size:1.35rem}
+.net-month .kpi small{font-size:.8rem;color:var(--muted)}
+.net-month .kpi:first-child{background:var(--brand);color:#fff}
+.net-month .kpi:first-child span,.net-month .kpi:first-child small{color:rgba(255,255,255,.85)}
+.net-chart h3{margin:.2rem 0;font-size:1rem}
+.net-months .net-bar{width:30%}
