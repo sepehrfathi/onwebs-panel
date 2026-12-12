@@ -389,6 +389,32 @@ def v11(a, c, secret):
     check('domain purged, folder kept in file trash', 'برای همیشه حذف شد' in body and not t['domains'] and any(x['orig'] == 'addon-' + TD for x in t['files']), (alerts(body), t))
     check('domain gone from nginx', ('addon-' + TD) not in open('/etc/nginx/sites-available/site-' + TA).read())
 
+    print('== sub-folder services')
+    helper('fs.mkdir', {'user': TA, 'path': 'public_html/zapp'})
+    helper('fs.touch', {'user': TA, 'path': 'public_html/zapp/index.html'})   # 0644: nginx must read it
+    helper('fs.write', {'user': TA, 'path': 'public_html/zapp/index.html', 'content': '<h1>zapp</h1>'})
+    st, body = c.post('/urls', {'do': 'sub', 'op': 'add', 'domain': TD, 'sub': 'nope-missing'})
+    check('sub-service: missing folder refused', 'پیدا نشد' in body, alerts(body))
+    st, body = c.post('/urls', {'do': 'sub', 'op': 'add', 'domain': TD, 'sub': '../etc'})
+    check('sub-service: bad folder name refused', 'نامعتبر' in body, alerts(body))
+    st, body = c.post('/urls', {'do': 'sub', 'op': 'add', 'domain': TD, 'sub': 'zapp'})
+    check('sub-service added by hand', 'سرویس جدا ثبت شد' in body and (TD + '/zapp') in body and 'زیرسرویس' in body, alerts(body))
+    st, body = c.post('/urls', {'do': 'sub', 'domain': TD, 'sub': 'zapp', 'label': 'اپ تست', 'entry': '/other/login.php'})
+    check('sub-service: entry outside folder refused', 'داخل همین پوشه' in body, alerts(body))
+    st, body = c.post('/urls', {'do': 'sub', 'domain': TD, 'sub': 'zapp', 'label': 'اپ تست', 'entry': '/zapp/index.html'})
+    check('sub-service named, entry page link', 'اپ تست' in body and ('://%s/zapp/index.html' % TD) in body, alerts(body))
+    st, body = c.post('/urls', {'do': 'sub', 'domain': OD, 'sub': 'zapp', 'op': 'hide'})
+    check('sub-service: other account domain refused', 'ذخیره شد' not in body and 'پنهان شد' not in body, alerts(body))
+    st, body = c.post('/urls', {'do': 'sub', 'domain': TD, 'sub': 'zapp', 'op': 'hide'})
+    check('sub-service hidden', 'پنهان شد' in body and 'زیرسرویس‌های پنهان' in body and 'class="ucard t-purple' not in body, alerts(body))
+    st, body = c.post('/urls', {'do': 'sub', 'domain': TD, 'sub': 'zapp', 'op': 'show'})
+    check('sub-service shown again', 'دوباره در فهرست' in body and 'is-sub' in body)
+    st, body = a.get('/urls?f=' + TD)
+    check('owner sees sub-service', 'اپ تست' in body and 'سرویس داخلی' in body)
+    for i in range(2):
+        subprocess.run(['curl', '-s', '-o', '/dev/null', '-A', 'Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0 Safari/537.36',
+                        '--resolve', TD + ':80:127.0.0.1', 'http://%s/zapp/?q=%d' % (TD, i)])
+
     print('== reports & usage')
     for i in range(3):
         subprocess.run(['curl', '-s', '-o', '/dev/null', '-A', 'Mozilla/5.0 (X11; Linux x86_64) Chrome/120.0 Safari/537.36', '-e', 'https://www.google.com/',
@@ -401,6 +427,17 @@ def v11(a, c, secret):
             break
         time.sleep(5)
     check('visits counted per domain', pv >= 3 and any(r[0] == 'google.com' for r in m['tops']['r']), (pv, m['tops']))
+    zp = 0
+    for _ in range(20):
+        zp = sum(r[1] for r in helper('metrics.acct', {'user': TA, 'range': '24h', 'host': TD + '/zapp'})['data']['days'])
+        if zp:
+            break
+        time.sleep(5)
+    check('sub-service visits counted on their own', zp >= 2, zp)
+    tot = helper('metrics.acct', {'user': TA, 'range': '24h'})['data']
+    check('sub-service visits not double counted in account total', tot['per'] and all('/' not in r[0] for r in tot['per']), tot['per'])
+    st, body = c.get('/usage?host=' + TD + '/zapp')
+    check('sub-service usage page', st == 200 and (TD + '/zapp') in body)
     st, body = a.get('/reports')
     check('owner reports page', st == 200 and 'آیا سرور کافی است' in body and '<svg class="chart"' in body, alerts(body))
     st, body = a.get('/reports?range=30d')

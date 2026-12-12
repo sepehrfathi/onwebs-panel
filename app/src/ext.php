@@ -110,6 +110,18 @@ function urls_post(array $ctx): never {
         case 'php': case 'ssl':
             site_common_post($acct, post('do'));
             break;
+        case 'sub':   // sub-folder service: name, entry page, hide/show, add by hand
+            $sub = post('sub');
+            $args = ['user' => $acct, 'domain' => $d, 'sub' => $sub];
+            if (post('op') === 'hide' || post('op') === 'show') $args['hidden'] = post('op') === 'hide';
+            elseif (post('op') === 'add') $args += ['manual' => true, 'label' => post('label')];
+            elseif (post('op') === 'remove') $args['remove'] = true;
+            else $args += ['label' => post('label'), 'entry' => post('entry')];
+            helper('url.sub_set', $args);
+            activity('سرویس زیرپوشه ' . $d . '/' . $sub . ' (' . (post('op') ?: 'ویرایش') . ')', $acct);
+            flash('ok', match (post('op')) { 'hide' => $d . '/' . $sub . ' از فهرست پنهان شد.', 'show' => $d . '/' . $sub . ' دوباره در فهرست است.',
+                'add' => $d . '/' . $sub . ' به‌عنوان سرویس جدا ثبت شد.', 'remove' => 'تنظیمات ' . $d . '/' . $sub . ' پاک شد.', default => 'ذخیره شد.' });
+            break;
         case 'app':
             helper('app.action', ['user' => $acct, 'domain' => $d, 'do' => post('act')]);
             activity('Node ' . post('act') . ' ' . $d, $acct);
@@ -401,7 +413,9 @@ function export_urls(array $rows, string $r, string $name, ?string $u = null): n
     foreach ($rows as $x) {
         if (!empty($x['trashed'])) continue;
         $t = $mx['host_tot'][$x['domain']] ?? [0, 0, 0, 0];
-        $out[] = [$x['domain'], $x['acct'], $x['type'] === 'node' ? 'Node.js' : 'PHP ' . ($x['php'] ?? ''), $x['state'] ?? '', $x['port'] ?? '', $x['folder'] ?? '',
+        if (!empty($x['hidden'])) continue;
+        if ($x['type'] === 'sub') $x['state'] = 'https://' . $x['parent'] . $x['entry'];
+        $out[] = [$x['domain'], $x['acct'], $x['type'] === 'node' ? 'Node.js' : ($x['type'] === 'sub' ? 'زیرسرویس ' . ($x['kind'] === 'php' ? 'PHP' : 'HTML') : 'PHP ' . ($x['php'] ?? '')), $x['state'] ?? '', $x['port'] ?? '', $x['folder'] ?? '',
                   $x['dns_ok'] ? 'این سرور' : implode(' ', $x['dns'] ?? []), $x['ssl']['days'] ?? '', $x['ssl']['expires'] ?? '', $t[0], $t[1], $t[2], mb_((float)$t[2]), $t[3]];
     }
     csv_send($name, ['دامنه', 'اکانت', 'سرویس', 'وضعیت', 'پورت', 'پوشه', 'DNS', 'روز تا انقضای SSL', 'انقضای SSL', 'بازدید صفحه (' . $mx['range'] . ')', 'درخواست', 'ترافیک (بایت)', 'ترافیک (مگابایت)', 'خطای 5xx'], $out);

@@ -1562,6 +1562,7 @@ def op_audit_tail(args, actor):
 # v1.1 — usage metrics & visits, forecasts, hosting plans, Node apps, caches, terminal tickets
 # =====================================================================================================
 import sqlite3
+import glob
 
 MDIR = '/var/lib/onwebs-panel-metrics'
 MDB = MDIR + '/metrics.db'
@@ -1785,6 +1786,7 @@ def parse_traffic(c):
     if not os.path.exists(TRAFFIC_LOG):
         return
     hm = host_map()
+    subs = sub_hosts()
     pos = st_get(c, 'tr_pos', {})
     st = os.stat(TRAFFIC_LOG)
     chunks = []
@@ -1804,18 +1806,8 @@ def parse_traffic(c):
     days = {}
     vis = set()
     tops = {}
-    end_off = 0
-    for path, off in chunks:
-        with open(path, 'rb') as f:
-            f.seek(off)
-            data = f.read(200 * 1024 * 1024)
-            last_nl = data.rfind(b'\n')
-            if last_nl < 0:
-                end_off = off
-                continue
-            data = data[:last_nl + 1]
-            end_off = off + len(data)
-        for line in data.decode('utf-8', 'replace').splitlines():
+    def ingest(text, only=None):
+        for line in text.splitlines():
             p = line.split('\t')
             if len(p) < 9:
                 continue
@@ -1830,30 +1822,72 @@ def parse_traffic(c):
             dom = hit[1]
             method, uri, ip, ua, ref = p[4], p[5], p[6], p[7], p[8]
             m_ts = int(t // 60 * 60)
+            path_ = uri.split('?', 1)[0]
             dkey = time.strftime('%Y-%m-%d', time.localtime(t))
             bot = (ua in ('', '-')) or bool(BOT_RX.search(ua))
-            path_ = uri.split('?', 1)[0]
             pv = (not bot and method == 'GET' and 200 <= status < 400 and not ASSET_RX.search(path_) and not NOPV_RX.search(path_))
-            row = minute.setdefault((m_ts, dom), [0, 0, 0, 0, 0, 0])
-            row[0] += 1; row[1] += nbytes; row[2] += pv; row[3] += bot; row[4] += 400 <= status < 500; row[5] += status >= 500
-            dr = days.setdefault((dkey, dom), [0, 0, 0, 0, 0, 0, 0])
-            dr[0] += 1; dr[1] += nbytes; dr[2] += pv; dr[3] += bot; dr[4] += 400 <= status < 500; dr[5] += status >= 500
-            if pv:
-                mob = bool(re.search(r'Mobile|Android|iPhone|iPad', ua))
-                dr[6] += mob
-                vis.add((dkey, dom, hashlib.sha1(('%s|%s' % (ip, ua)).encode()).hexdigest()[:16]))
-                k = (dkey, dom, 'p', path_[:150] or '/')
-                tops[k] = tops.get(k, 0) + 1
-                if ref not in ('', '-'):
-                    rh = re.sub(r'^www\.', '', (urllib_host(ref) or ''))
-                    if rh and rh != dom and hm.get(rh, (None, None))[1] != dom:
-                        k = (dkey, dom, 'r', rh[:100])
-                        tops[k] = tops.get(k, 0) + 1
-                k = (dkey, dom, 'b', browser_of(ua))
-                tops[k] = tops.get(k, 0) + 1
-            elif status == 404 and not bot:
-                k = (dkey, dom, 'e', path_[:150])
-                tops[k] = tops.get(k, 0) + 1
+            keys = [dom]
+            if dom in subs:
+                sg = path_.split('/', 2)[1] if path_.startswith('/') and len(path_) > 1 else ''
+                if sg in subs[dom]:
+                    keys.append(dom + '/' + sg)
+            for key in keys:
+                row = minute.setdefault((m_ts, key), [0, 0, 0, 0, 0, 0])
+                row[0] += 1; row[1] += nbytes; row[2] += pv; row[3] += bot; row[4] += 400 <= status < 500; row[5] += status >= 500
+                dr = days.setdefault((dkey, key), [0, 0, 0, 0, 0, 0, 0])
+                dr[0] += 1; dr[1] += nbytes; dr[2] += pv; dr[3] += bot; dr[4] += 400 <= status < 500; dr[5] += status >= 500
+                if pv:
+                    mob = bool(re.search(r'Mobile|Android|iPhone|iPad', ua))
+                    dr[6] += mob
+                    vis.add((dkey, key, hashlib.sha1(('%s|%s' % (ip, ua)).encode()).hexdigest()[:16]))
+                    k = (dkey, key, 'p', path_[:150] or '/')
+                    tops[k] = tops.get(k, 0) + 1
+                    if ref not in ('', '-'):
+                        rh = re.sub(r'^www\.', '', (urllib_host(ref) or ''))
+                        if rh and rh != dom and hm.get(rh, (None, None))[1] != dom:
+                            k = (dkey, key, 'r', rh[:100])
+                            tops[k] = tops.get(k, 0) + 1
+                    k = (dkey, key, 'b', browser_of(ua))
+                    tops[k] = tops.get(k, 0) + 1
+                elif status == 404 and not bot:
+                    k = (dkey, key, 'e', path_[:150])
+                    tops[k] = tops.get(k, 0) + 1
+
+    end_off = 0
+    seen = set(st_get(c, 'subs_seen', []))
+    cur = {d + '/' + s_ for d, ss in subs.items() for s_ in ss}
+    new = cur - seen
+    if new and pos:
+        cut = time.time() - 86400 * 40
+        for old in sorted(glob.glob(TRAFFIC_LOG + '.*'), reverse=True) + [TRAFFIC_LOG]:
+            try:
+                if os.path.getmtime(old) < cut:
+                    continue
+                if old.endswith('.gz'):
+                    import gzip
+                    with gzip.open(old, 'rb') as g:
+                        ingest(g.read(300 * 1024 * 1024).decode('utf-8', 'replace'), new)
+                elif old == TRAFFIC_LOG:
+                    with open(old, 'rb') as g:
+                        ingest(g.read(chunks[-1][1] if chunks[-1][0] == TRAFFIC_LOG else 0).decode('utf-8', 'replace'), new)
+                else:
+                    with open(old, 'rb') as g:
+                        ingest(g.read(300 * 1024 * 1024).decode('utf-8', 'replace'), new)
+            except OSError:
+                continue
+    if cur != seen:
+        st_set(c, 'subs_seen', sorted(cur))
+    for path, off in chunks:
+        with open(path, 'rb') as f:
+            f.seek(off)
+            data = f.read(200 * 1024 * 1024)
+            last_nl = data.rfind(b'\n')
+            if last_nl < 0:
+                end_off = off
+                continue
+            data = data[:last_nl + 1]
+            end_off = off + len(data)
+        ingest(data.decode('utf-8', 'replace'))
     for (m_ts, dom), r in minute.items():
         c.execute('''INSERT INTO web VALUES(?,0,?,?,?,?,?,?,?) ON CONFLICT(r, host, ts) DO UPDATE SET req=req+excluded.req,
                      bytes=bytes+excluded.bytes, pv=pv+excluded.pv, bots=bots+excluded.bots, s4=s4+excluded.s4, s5=s5+excluded.s5''',
@@ -1985,7 +2019,7 @@ def op_metrics_sys(args, actor):
             accts.setdefault(st['acct'], {})
             accts[st['acct']]['bytes'] = accts[st['acct']].get('bytes', 0) + st['bytes']
             accts[st['acct']]['pv'] = accts[st['acct']].get('pv', 0) + st['pv']
-        web = series(c, [('SUM', 'req'), ('SUM', 'bytes'), ('SUM', 'pv'), ('SUM', 's5')], 'web', '', (), span, bucket, res)
+        web = series(c, [('SUM', 'req'), ('SUM', 'bytes'), ('SUM', 'pv'), ('SUM', 's5')], 'web', "AND instr(host, '/')=0", (), span, bucket, res)
         # forecasts and capacity, always from the longest history available
         drow = [(t, v) for t, v in c.execute('SELECT (ts/86400)*86400, MAX(disk) FROM sys WHERE r=1 AND ts>=? GROUP BY ts/86400 ORDER BY 1', (int(time.time()) - 30 * 86400,))]
         if len(drow) < 3:
@@ -2004,8 +2038,8 @@ def op_metrics_sys(args, actor):
         fc['cpu'] = {'p95': pct(cpu7, .95), 'avg': (sum(cpu7) / len(cpu7)) if cpu7 else None, 'max': cpu7[-1] if cpu7 else None, 'cores': cpus}
         fc['mem'] = {'p95': pct(mem7, .95), 'max': mem7[-1] if mem7 else None, 'total': mem['MemTotal'],
                      'swap_used': mem['SwapTotal'] - mem['SwapFree'], 'swap_total': mem['SwapTotal']}
-        tw = c.execute('SELECT SUM(pv), SUM(bytes) FROM day WHERE day>=?', (time.strftime('%Y-%m-%d', time.localtime(time.time() - 6 * 86400)),)).fetchone()
-        lw = c.execute('SELECT SUM(pv), SUM(bytes) FROM day WHERE day>=? AND day<?', (time.strftime('%Y-%m-%d', time.localtime(time.time() - 13 * 86400)),
+        tw = c.execute("SELECT SUM(pv), SUM(bytes) FROM day WHERE instr(host, '/')=0 AND day>=?", (time.strftime('%Y-%m-%d', time.localtime(time.time() - 6 * 86400)),)).fetchone()
+        lw = c.execute("SELECT SUM(pv), SUM(bytes) FROM day WHERE instr(host, '/')=0 AND day>=? AND day<?", (time.strftime('%Y-%m-%d', time.localtime(time.time() - 13 * 86400)),
                                                                                   time.strftime('%Y-%m-%d', time.localtime(time.time() - 6 * 86400)))).fetchone()
         fc['traffic'] = {'this_week_pv': tw[0], 'this_week_bytes': tw[1], 'last_week_pv': lw[0], 'last_week_bytes': lw[1]}
         fc['history_h'] = round(hist_h, 1)
@@ -2020,7 +2054,7 @@ def op_metrics_acct(args, actor):
     r, (span, bucket, res) = rng(args)
     names = [d['name'] for d in a['domains']]
     host = args.get('host') or ''
-    if host and host not in names:
+    if host and host not in names and not (host.split('/', 1)[0] in names and RE_SUB.match(host.split('/', 1)[-1] or '-')):
         raise Bad('domain not in this account')
     hosts = [host] if host else names
     c = mdb()
@@ -2056,8 +2090,8 @@ def op_metrics_spark(args, actor):
     c = mdb()
     try:
         return {'sys': series(c, ['cpu', 'mem', 'mem_total', 'rx', 'tx'], 'sys', '', (), 86400, 900, 0),
-                'web': series(c, [('SUM', 'pv'), ('SUM', 'req')], 'web', '', (), 86400, 900, 0),
-                'today': c.execute('SELECT SUM(pv), SUM(uv), SUM(req), SUM(bytes) FROM day WHERE day=?', (time.strftime('%Y-%m-%d'),)).fetchone()}
+                'web': series(c, [('SUM', 'pv'), ('SUM', 'req')], 'web', "AND instr(host, '/')=0", (), 86400, 900, 0),
+                'today': c.execute("SELECT SUM(pv), SUM(uv), SUM(req), SUM(bytes) FROM day WHERE instr(host, '/')=0 AND day=?", (time.strftime('%Y-%m-%d'),)).fetchone()}
     finally:
         c.close()
 
@@ -2093,7 +2127,7 @@ def op_metrics_rows(args, actor):
     try:
         since = keys[0]
         w = c.execute('SELECT (ts/?)*? b, host, SUM(pv), SUM(req), SUM(bytes), SUM(s5) FROM web WHERE r=? AND ts>=? GROUP BY b, host', (bucket, bucket, res, since)).fetchall()
-        w = [r for r in w if r[1] in hosts]
+        w = [r for r in w if r[1].split('/', 1)[0] in hosts]
         pv = fill(w, lambda r: [(r[1], r[2])])
         tot = {}
         for r in w:
@@ -3106,6 +3140,162 @@ def op_domain_purge(args, actor):
     return {'folder_to_trash': bool(moved)}
 
 
+# ---------- sub-services: separate apps living in sub-folders of one domain (example.com/app, example.com/shop ...) ----------
+SUB_SKIP = {'assets', 'css', 'js', 'img', 'images', 'image', 'fonts', 'font', 'uploads', 'upload', 'media', 'static', 'vendor',
+            'node_modules', 'cgi-bin', '.well-known', '__macosx', 'wp-admin', 'wp-content', 'wp-includes', 'storage', 'cache', 'tmp',
+            'temp', 'logs', 'log', 'includes', 'inc', 'lib', 'libs', 'config', 'backup', 'backups', 'private', 'dist', 'build'}
+RE_SUB = re.compile(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,59}$')
+RE_SUBPATH = re.compile(r'^/[A-Za-z0-9._~%/+-]{0,200}$')
+SUB_INDEX = ('index.php', 'index.html', 'index.htm')
+SUB_LOGIN = ('login.php', 'login.html', 'signin.php', 'login')
+
+
+def _sub_scan(path):
+    """(has index, php files, login page relative path) of one folder: breadth-first, 3 levels, no symlinks, bounded."""
+    has_index, php, login, seen = False, 0, None, 0
+    queue = [(path, '', 0)]
+    while queue:
+        p, rel, depth = queue.pop(0)
+        try:
+            entries = sorted(os.scandir(p), key=lambda e: e.name)
+        except OSError:
+            continue
+        for e in entries:
+            seen += 1
+            if seen > 3000:
+                return has_index, php, login
+            if e.is_symlink():
+                continue
+            n = e.name.lower()
+            if e.is_file(follow_symlinks=False):
+                if depth == 0 and n in SUB_INDEX:
+                    has_index = True
+                if n.endswith('.php'):
+                    php += 1
+                if login is None and n in SUB_LOGIN[:3]:
+                    login = rel + e.name
+            elif e.is_dir(follow_symlinks=False) and depth < 2 and n not in SUB_SKIP and not n.startswith('.') and n not in ('dev', 'tt', 'test', 'old', 'views', 'templates', 'partials', 'src', 'app'):
+                queue.append((e.path, rel + e.name + '/', depth + 1))
+    return has_index, php, login
+
+
+def sub_apps(u, x, home=None):
+    """Sub-folder apps of one domain. Auto-detected only when the domain root itself has no index page (a container of apps);
+    owner/client overrides live in the domain's 'subs' map: {sub: {label, entry, hidden, manual}}."""
+    if x.get('type') not in ('php', 'static') or not (x.get('docroot') or x.get('dir')):
+        return []
+    over = x.get('subs') or {}
+    try:
+        home = home or pwd.getpwnam(u).pw_dir
+        root = confine(home, x.get('docroot') or x.get('dir'))
+    except Exception:
+        return []
+    out = {}
+    try:
+        top = {e.name: e for e in os.scandir(root)}
+    except OSError:
+        top = {}
+    container = not any(n in top for n in SUB_INDEX)
+    if container:
+        for name, e in sorted(top.items()):
+            if e.is_symlink() or not e.is_dir(follow_symlinks=False) or not RE_SUB.match(name) or name.lower() in SUB_SKIP:
+                continue
+            has_index, php, login = _sub_scan(e.path)
+            if not (has_index or php or login):
+                continue
+            if has_index:
+                login = None   # its own index page routes the app (/<sub>/login is probed later); login files deeper down are templates
+            out[name] = {'sub': name, 'kind': 'php' if php else 'static', 'entry': '/%s/%s' % (name, login) if login else '/%s/' % name,
+                         'front': bool(php and has_index), 'auto': True}
+    for name, o in over.items():
+        r = out.setdefault(name, {'sub': name, 'kind': 'php', 'entry': '/%s/' % name, 'front': False, 'auto': False})
+        if not r['auto'] and not o.get('manual'):
+            out.pop(name)
+            continue
+        if o.get('entry'):
+            r['entry'] = o['entry']; r['front'] = False
+        r['label'] = o.get('label') or ''
+        r['hidden'] = bool(o.get('hidden'))
+    return [dict({'label': '', 'hidden': False}, **v) for _, v in sorted(out.items())]
+
+
+def sub_hosts(accts=None):
+    """{domain: {sub, ...}} of visible sub-services (for the traffic parser)."""
+    m = {}
+    for u, a in (accts or reg()['accounts']).items():
+        try:
+            home = pwd.getpwnam(u).pw_dir
+        except KeyError:
+            continue
+        for x in a['domains']:
+            subs = {s_['sub'] for s_ in sub_apps(u, x, home) if not s_['hidden']}
+            if subs:
+                m[x['name']] = subs
+    return m
+
+
+def sub_probe(dom, sub):
+    """Front-controller apps (index.php routes): is /<sub>/login a page? Cached 6 h."""
+    c = mdb()
+    try:
+        cache = st_get(c, 'subprobe', {})
+        k = dom + '/' + sub
+        if k in cache and cache[k][0] > time.time() - 6 * 3600:
+            return cache[k][1]
+        p = run(['curl', '-s', '-o', '/dev/null', '-w', '%{http_code}', '-m', '4', '--resolve', '%s:443:127.0.0.1' % dom,
+                 '-A', 'onwebs-panel monitor', 'https://%s/%s/login' % (dom, sub)], check=False, timeout=8)
+        ok = p.stdout.decode().strip() == '200'
+        cache[k] = [int(time.time()), ok]
+        st_set(c, 'subprobe', cache)
+        c.commit()
+        return ok
+    except Exception:
+        return False
+    finally:
+        c.close()
+
+
+def op_url_sub_set(args, actor):
+    """Name, entry page, hide/show, or add by hand a sub-folder service of a domain."""
+    u, a = acct(args)
+    d = s(args, 'domain', RE_DOMAIN)
+    x = domain_of(a, d)
+    sub = args.get('sub')
+    if not isinstance(sub, str) or not RE_SUB.match(sub):
+        raise Bad('invalid folder name')
+    if x.get('type') not in ('php', 'static'):
+        raise Bad('only PHP or static sites have sub-folder services')
+    r = reg()
+    xx = [y for y in r['accounts'][u]['domains'] if y['name'] == d][0]
+    subs = xx.setdefault('subs', {})
+    o = subs.get(sub, {})
+    if args.get('remove'):
+        subs.pop(sub, None)
+    else:
+        if 'label' in args:
+            lb = str(args.get('label') or '').strip()
+            if len(lb) > 60 or any(ch in lb for ch in '<>"\n\r\t'):
+                raise Bad('invalid label')
+            o['label'] = lb
+        if 'entry' in args:
+            en = str(args.get('entry') or '').strip()
+            if en and (not RE_SUBPATH.match(en) or '..' in en or not (en == '/' + sub or en.startswith('/' + sub + '/'))):
+                raise Bad('entry must be a path inside this folder')
+            o['entry'] = en
+        if 'hidden' in args:
+            o['hidden'] = bool(args.get('hidden'))
+        if args.get('manual'):
+            home = pwd.getpwnam(u).pw_dir
+            if not os.path.isdir(confine(home, os.path.join(xx.get('docroot') or xx.get('dir'), sub))):
+                raise Bad('folder not found')
+            o['manual'] = True
+        subs[sub] = {k: v for k, v in o.items() if v not in ('', False, None)}
+    if not subs:
+        xx.pop('subs', None)
+    save_reg(r)
+    return True
+
+
 def op_url_list(args, actor):
     """Everything served, for the URL manager: every domain of every account (or one account) with type, folder, state, SSL, DNS."""
     accts = reg()['accounts']
@@ -3140,6 +3330,14 @@ def op_url_list(args, actor):
             if x.get('unit'):
                 row['state'] = unit_state(x['unit'])
             out.append(row)
+            for sa in sub_apps(u, x):
+                if sa['front'] and sub_probe(d, sa['sub']):
+                    sa['entry'] = '/%s/login' % sa['sub']
+                out.append({'acct': u, 'label': row['label'], 'system': row['system'], 'domain': d + '/' + sa['sub'], 'parent': d,
+                            'sub': sa['sub'], 'name': sa['label'], 'entry': sa['entry'], 'hidden': sa['hidden'], 'auto': sa['auto'],
+                            'type': 'sub', 'kind': sa['kind'], 'folder': (x.get('docroot') or x.get('dir')) + '/' + sa['sub'],
+                            'ssl': row['ssl'], 'dns': ips, 'dns_ok': row['dns_ok'], 'today': pv.get(d + '/' + sa['sub']),
+                            'suspended': row['suspended'], 'main': False, 'php': row.get('php')})
         for t in a.get('trash_domains', []):
             out.append({'acct': u, 'label': a.get('label') or u, 'domain': t['domain']['name'], 'type': t['domain'].get('type'),
                         'folder': t['domain'].get('dir') or t['domain'].get('docroot'), 'trashed': t['t']})
@@ -3171,6 +3369,7 @@ OPS = {
     'term.ticket': op_term_ticket, 'term.sessions': op_term_sessions, 'acct.set_terminal': op_acct_set_terminal,
     'trash.list': op_trash_list, 'trash.restore': op_trash_restore, 'trash.purge': op_trash_purge,
     'domain.trash': op_domain_trash, 'domain.restore': op_domain_restore, 'domain.purge': op_domain_purge, 'url.list': op_url_list,
+    'url.sub_set': op_url_sub_set,
 }
 READONLY = {'audit.tail', 'sys.health', 'acct.list', 'acct.get', 'db.list', 'fs.list', 'fs.read', 'cron.get', 'logs.list', 'logs.read',
             'backup.list', 'backup.all', 'mail.list', 'qr.svg', 'f2b.status', 'metrics.sys', 'metrics.acct', 'metrics.spark', 'metrics.rows',

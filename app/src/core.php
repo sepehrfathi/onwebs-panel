@@ -2,7 +2,7 @@
 // OnWebs Panel — core: config, storage, sessions, CSRF, auth, TOTP, root-helper client, formatting.
 declare(strict_types=1);
 
-const PANEL_VERSION = '1.3.0';
+const PANEL_VERSION = '1.4.0';
 const PANEL_STATE = '/var/lib/onwebs-panel';
 const PANEL_DB = PANEL_STATE . '/panel.db';
 const PANEL_XFER = PANEL_STATE . '/xfer';
@@ -302,6 +302,11 @@ function tr_error(string $e): string {
         'not a Node app' => 'این دامنه اپ Node نیست.',
         'package.json not found in the app folder' => 'فایل package.json در پوشه‌ی اپ نیست.',
         'plan does not include terminal' => 'ترمینال برای این اکانت باز نیست.',
+        'folder not found' => 'این پوشه داخل ریشه‌ی سایت پیدا نشد.',
+        'invalid folder name' => 'نام پوشه نامعتبر است (فقط حروف انگلیسی، عدد، نقطه، - و _).',
+        'entry must be a path inside this folder' => 'صفحه‌ی ورود باید مسیری داخل همین پوشه باشد؛ مثلاً /app/login.php',
+        'only PHP or static sites have sub-folder services' => 'فقط سایت‌های PHP یا HTML زیرسرویس پوشه‌ای دارند.',
+        'invalid label' => 'نام نمایشی نامعتبر است (حداکثر ۶۰ نویسه).',
         'terminal not enabled for this account' => 'ترمینال برای این اکانت باز نیست؛ فقط مدیر سرور می‌تواند آن را باز کند.',
         'plan does not include Node apps' => 'اپ Node در پکیج این اکانت نیست.',
         'just cleared, try again in a minute' => 'همین الان تازه شد؛ یک دقیقه‌ی دیگر دوباره امتحان کنید.',

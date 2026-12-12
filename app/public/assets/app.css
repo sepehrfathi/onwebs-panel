@@ -305,3 +305,8 @@ td details[open] .stack{position:absolute;left:0;z-index:4;min-width:260px;backg
 .pk-add{border-top:1px solid var(--line);margin-top:1rem;padding-top:.6rem}
 .pk-add .row{gap:.8rem;flex-wrap:wrap}.pk-add label{flex:1 1 220px}
 .passkeys td .ic{width:16px;height:16px;vertical-align:-3px;color:var(--brand)}
+/* sub-folder services */
+.ucard.t-purple{border-top-color:#6b4fbb}.avatar.t-purple{background:#6b4fbb}
+.ucard .sub-url{color:var(--muted);direction:ltr;text-align:right}
+.pill.sub{background:#efeafd;color:#4b3596;border-color:#d9cff7}
+a.pill.sub{text-decoration:none}

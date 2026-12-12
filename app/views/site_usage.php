@@ -10,7 +10,7 @@ $hostQ = $host !== '' ? '&host=' . rawurlencode($host) : '';
 ?>
 <div class="row between"><?= range_tabs($u, $range, $hostQ) ?>
   <form method="get" action="<?= h($u) ?>" class="row inline"><input type="hidden" name="range" value="<?= h($range) ?>">
-    <select name="host" class="short ltr" data-autosubmit><option value="">همه‌ی دامنه‌ها</option>
+    <select name="host" class="short ltr" data-autosubmit><option value="">همه‌ی دامنه‌ها</option><?php if ($host !== '' && !in_array($host, $m['hosts'], true)): ?><option value="<?= h($host) ?>" selected><?= h($host) ?></option><?php endif; ?>
       <?php foreach ($m['hosts'] as $hh): ?><option value="<?= h($hh) ?>" <?= $hh === $host ? 'selected' : '' ?>><?= h($hh) ?></option><?php endforeach; ?></select>
     <button class="btn small">نمایش</button>
     <a class="btn small" href="<?= h($base . '/export?what=' . ($host !== '' ? 'host' : 'account') . '&range=' . $range . $hostQ) ?>">⬇ خروجی CSV<?= $host !== '' ? ' این دامنه' : ' اکانت' ?></a></form>

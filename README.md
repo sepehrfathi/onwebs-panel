@@ -28,6 +28,10 @@ Owner panel on one hostname, client panel on another; every privileged action go
 - **مدیریت کش:** پاک کردن کش وردپرس/Laravel/Next.js و تازه کردن OPcache.
 - **ترمینال وب:** فقط برای مدیر، روی هر اکانت با کاربر خود همان اکانت (هرگز root)؛ مشتری فقط اگر مدیر برای اکانتش باز کند (بستن دسترسی، ترمینال باز مشتری را فوراً می‌بندد). کد دومرحله‌ای تازه، بلیت یک‌بارمصرف، بسته شدن بعد از بیکاری و ثبت کامل جلسه.
 
+- **زیرسرویس‌ها:** اپ‌های جدایی که در زیرپوشه‌ی یک دامنه هستند (مثل `example.com/app/login`) خودکار پیدا می‌شوند و در URL Manager کارت جدا، لینک صفحه‌ی ورود، بازدید و ترافیک جدا دارند؛ می‌شود اسم و صفحه‌ی ورود را عوض کرد، مخفی کرد یا زیرپوشه را دستی ثبت کرد.
+
+**v1.4 (English):** sub-folder services: separate apps living in sub-folders of a container domain are detected (index/login page, front-controller probe), listed in the URL Manager as their own cards with entry link, visits and traffic (back-filled from rotated logs, never double-counted in totals); rename, change entry page, hide, or register a folder by hand.
+
 **v1.3 (English):** passkey (WebAuthn) sign-in: password-less login, passkey as the second step after the password, passkey to unlock the web terminal; up to 3 named passkeys per user on the security page (adding one needs the current password); passkey failures feed the fail2ban jail.
 
 **v1.1 (English):** usage charts and capacity forecast; per-domain visit analytics from nginx logs; hosting plans enforced with systemd slices; URL Manager; two-step delete with Trash; Node.js apps as hardened systemd units; cache management; web terminal (xterm.js; owner-only by default, opened per account for a client by the owner; runs as the account user behind a fresh TOTP code, one-time ticket, idle timeout, recorded).
