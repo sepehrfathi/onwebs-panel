@@ -1624,8 +1624,14 @@ def host_map():
     return m
 
 
+def unit_installed(u):
+    """True if a unit file exists (e.g. php7.4-fpm is optional and absent on some servers)."""
+    return any(os.path.exists('%s/%s.service' % (d, u)) for d in
+               ('/etc/systemd/system', '/run/systemd/system', '/lib/systemd/system', '/usr/lib/systemd/system'))
+
+
 def tracked_units():
-    units = list(CORE_UNITS)
+    units = [u for u in CORE_UNITS if unit_installed(u)]
     p = run(['systemctl', 'list-units', '--type=service', '--all', '--no-legend', '--plain', 'onwebs-node@*', 'ow-app-*'], check=False)
     units += [l.split()[0].removesuffix('.service') for l in p.stdout.decode().splitlines() if l.strip()]
     for a in reg()['accounts'].values():
