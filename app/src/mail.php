@@ -13,7 +13,9 @@ function webmail_url(): string {
     return 'https://webmail.' . implode('.', count($parts) > 2 ? array_slice($parts, 1) : $parts);
 }
 
-function mail_api_on(): bool { return is_readable(MAIL_TOKEN_FILE); }
+/** v1.6: never on a server with hosting off. The mail API is called by PHP with its own token, outside the root helper, so
+ *  the hosting switch is applied here too (and, best, no token file is installed on such a server). */
+function mail_api_on(): bool { return hosting_on() && is_readable(MAIL_TOKEN_FILE); }
 
 function mail_api_base(): array {
     $u = parse_url((string)(conf()['mail_api_url'] ?? 'http://127.0.0.1:8787/api/v1'));
@@ -22,6 +24,7 @@ function mail_api_base(): array {
 
 /** @return array decoded JSON body (ok=true); throws HelperError with the API's Persian message otherwise. */
 function mail_api(string $method, string $path, array|string $scope, ?array $body = null, bool $allow404 = false): ?array {
+    if (!hosting_on()) throw new HelperError(tr_error('hosting features are off on this server'));
     if ($scope !== 'super') {
         if (!$scope) throw new HelperError('این اکانت دامنه‌ی ایمیلی ندارد.');
         foreach ($scope as $d) if (!preg_match('/^[a-z0-9.-]{3,253}$/', $d)) throw new HelperError('دامنه‌ی نامعتبر.');

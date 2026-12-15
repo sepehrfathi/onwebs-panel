@@ -41,7 +41,7 @@ function do_login(): never {
 function passkey_login(): never {
     if (post('a') === 'options') {
         if (too_many_attempts('-passkey-')) json_out(['error' => 'تلاش‌های ناموفق زیاد بود. ۱۵ دقیقه‌ی دیگر دوباره امتحان کنید.'], 429);
-        json_out(wa_get_options('login'));
+        wa_options_out(fn() => wa_get_options('login'));
     }
     try {
         [$pk, , $cnt] = wa_verify_get('login', $_POST, 'passkey_find');
@@ -60,7 +60,7 @@ function passkey_login(): never {
 function passkey_2fa(): never {
     $u = pending_user();
     if (too_many_attempts($u['username'])) json_out(['error' => 'تلاش‌های ناموفق زیاد بود. ۱۵ دقیقه‌ی دیگر دوباره امتحان کنید.'], 429);
-    if (post('a') === 'options') json_out(wa_get_options('2fa', array_column(passkeys_of((int)$u['id']), 'cred_id')));
+    if (post('a') === 'options') wa_options_out(fn() => wa_get_options('2fa', array_column(passkeys_of((int)$u['id']), 'cred_id')));
     try {
         [$pk, , $cnt] = wa_verify_get('2fa', $_POST, 'passkey_find');
         if ((int)$pk['user_id'] !== (int)$u['id']) throw new WebAuthnError('passkey of another user');
@@ -75,7 +75,7 @@ function finish_login(array $u, string $how = '', bool $json = false): never {
     session_regenerate_id(true);
     $_SESSION = [
         'uid' => (int)$u['id'], 'authed' => true, 'born' => time(), 'seen' => time(),
-        'fp' => hash('sha256', ($_SERVER['HTTP_USER_AGENT'] ?? '') . '|' . role()),
+        'fp' => session_fp(),
         'csrf' => bin2hex(random_bytes(32)),
     ];
     db()->prepare('UPDATE users SET last_login=?, last_ip=? WHERE id=?')->execute([date('Y-m-d H:i:s'), client_ip(), $u['id']]);
@@ -205,9 +205,11 @@ function do_passkey(): never {
         if (count($mine) >= PASSKEY_MAX) json_out(['error' => 'حداکثر ' . fa(PASSKEY_MAX) . ' Passkey می‌توانید داشته باشید؛ اول یکی را حذف کنید.'], 400);
         $name = trim(post('name'));
         if ($name === '' || mb_strlen($name) > 40) json_out(['error' => 'برای Passkey یک نام کوتاه بنویسید (مثلاً «آیفون» یا «لپ‌تاپ»).'], 400);
-        $o = wa_create_options($me, array_column($mine, 'cred_id'));
-        $_SESSION['wa']['name'] = $name;
-        json_out($o);
+        wa_options_out(function () use ($me, $mine, $name): array {
+            $o = wa_create_options($me, array_column($mine, 'cred_id'));
+            $_SESSION['wa']['name'] = $name;
+            return $o;
+        });
     }
     if ($a === 'register') {
         $name = (string)($_SESSION['wa']['name'] ?? 'Passkey');

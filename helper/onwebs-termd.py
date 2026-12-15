@@ -97,6 +97,24 @@ class WS:
             pass
 
 
+RE_HOSTPORT = re.compile(r'^([A-Za-z0-9.-]{1,253})(?::(\d{1,5}))?$')
+
+
+def check_host(conf, raw, origin):
+    """The Host header (with a port when the panel is not on 443) must name the panel on its own port, and the browser's
+    Origin must be exactly https://<that Host>. An explicit :443 counts as no port. Returns (host without port, ok)."""
+    m = RE_HOSTPORT.match(raw)
+    if not m:
+        return '', False
+    host, port = m.group(1), int(m.group(2) or 443)
+    try:
+        want = int(conf.get('admin_port') or 443)
+    except (TypeError, ValueError):
+        return host, False
+    hosts = {conf.get('admin_host'), conf.get('client_host')} - {None}
+    return host, host in hosts and port == want and origin == 'https://' + host + ('' if port == 443 else ':%d' % port)
+
+
 def handshake(conn):
     conn.settimeout(10)
     raw = b''
@@ -114,10 +132,8 @@ def handshake(conn):
             k, v = l.split(':', 1)
             hdr[k.strip().lower()] = v.strip()
     conf = json.load(open(CONF))
-    hosts = {conf.get('admin_host'), conf.get('client_host')} - {None}
-    host = hdr.get('host', '').split(':')[0]
-    origin = hdr.get('origin', '')
-    if host not in hosts or origin != 'https://' + host or hdr.get('upgrade', '').lower() != 'websocket' or 'sec-websocket-key' not in hdr:
+    host, origin_ok = check_host(conf, hdr.get('host', ''), hdr.get('origin', ''))
+    if not origin_ok or conf.get('hosting') is False or hdr.get('upgrade', '').lower() != 'websocket' or 'sec-websocket-key' not in hdr:
         conn.sendall(b'HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n')
         raise Closed()
     acc = base64.b64encode(hashlib.sha1((hdr['sec-websocket-key'] + GUID).encode()).digest()).decode()

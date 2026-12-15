@@ -5,12 +5,19 @@ $isAdmin = role() === 'admin';
 $items = $isAdmin
   ? [['/', 'home', 'داشبورد', 'grid'], ['/reports', 'reports', 'گزارش‌ها', 'chart'], ['/urls', 'urls', 'URL Manager', 'globe'], ['/terminal', 'terminal', 'ترمینال', 'term'], ['/accounts/new', 'new', 'اکانت جدید', 'plus'], ['/plans', 'plans', 'پکیج‌ها', 'box'], ['/users', 'users', 'کاربران پنل', 'users'], ['/backups', 'backups', 'بکاپ‌ها', 'archive'], ['/security-center', 'sec', 'مرکز امنیت', 'shield'], ['/settings', 'settings', 'تنظیمات و برند', 'sliders']]
   : [['/', 'home', 'پیشخوان', 'grid'], ['/usage', 'usage', 'مصرف و بازدید', 'chart'], ['/urls', 'urls', 'URL Manager', 'globe'], ['/files', 'files', 'مدیریت فایل', 'folder'], ['/apps', 'apps', 'اپ Node.js', 'node'], ['/cache', 'cache', 'کش', 'bolt'], ['/terminal', 'terminal', 'ترمینال', 'term'], ['/trash', 'trash', 'سطل زباله', 'trash'], ['/databases', 'databases', 'دیتابیس', 'db'], ['/email', 'email', 'ایمیل', 'mail'], ['/cron', 'cron', 'کرون‌جاب', 'clock'], ['/logs', 'logs', 'لاگ‌ها', 'list'], ['/backups', 'backups', 'بکاپ', 'archive']];
+if ($isAdmin && !hosting_on()) {   // v1.6: server without hosting: no account, plan, URL, terminal or account-backup pages
+    $items = array_values(array_filter($items, fn($x) => !in_array($x[1], ['urls', 'terminal', 'new', 'plans', 'backups'], true)));
+}
+if ($isAdmin && empty($bare) && !empty($me) && servers()['configured']) {   // v1.6: the server page exists only with /etc/onwebs-panel/server.json
+    array_splice($items, 2, 0, [['/server', 'server', 'سرور', 'server']]);
+    if (sites_enabled()) array_splice($items, 3, 0, [['/sites', 'sites', 'سایت‌ها', 'globe']]);   // v1.6 part C: "sites" in server.json
+}
 if (!$isAdmin && empty($bare) && !empty($me['account'])) {   // client: no terminal entry unless the owner opened it for this account
     try { $ok_ = plan_allows(account_info($me['account']), 'terminal'); } catch (Throwable) { $ok_ = false; }
     if (!$ok_) $items = array_values(array_filter($items, fn($x) => $x[1] !== 'terminal'));
 }
 $sw = null; $cur = null;
-if ($isAdmin && empty($bare)) {   // workspace switcher (whole server ↔ one account), list cached for a minute
+if ($isAdmin && empty($bare) && hosting_on()) {   // workspace switcher (whole server ↔ one account), list cached for a minute
     $c_ = $_SESSION['acct_nav'] ?? null;
     if (!$c_ || $c_[0] < time() - 60) {
         try { $c_ = [time(), array_map(fn($a) => [$a['label'] ?? '', count($a['domains']), $a['domains'][0]['name'] ?? '', !empty($a['suspended'])], helper('acct.list'))]; } catch (Throwable) { $c_ = [time(), []]; }

@@ -34,11 +34,11 @@ class Conn(http.client.HTTPSConnection):
 
 class Browser:
     def __init__(self, host):
-        self.host, self.cookies, self.csrf = host, {}, ''
+        self.host, self.cookies, self.csrf, self.origin = host, {}, '', None
 
     def req(self, method, path, fields=None, files=None, raw=False):
         c = Conn(self.host)
-        h = {'Host': self.host, 'User-Agent': 'onwebs-e2e', 'Origin': 'https://' + self.host}
+        h = {'Host': self.host, 'User-Agent': 'onwebs-e2e', 'Origin': self.origin or 'https://' + self.host}
         if self.cookies:
             h['Cookie'] = '; '.join('%s=%s' % kv for kv in self.cookies.items())
         body = None
@@ -114,7 +114,10 @@ def site_ok(domain):
 
 def mail_cleanup():
     import urllib.request
-    tok = open('/etc/onwebs-mail/api/onwebs-panel.token').read().strip()
+    try:
+        tok = open('/etc/onwebs-mail/api/onwebs-panel.token').read().strip()
+    except OSError:   # no OnWebs Mail on this server: nothing of the test was made there
+        return
     for method, path, body in (('DELETE', '/admins/ztadmin', None), ('DELETE', '/domains/' + TD, {'confirm': TD})):
         rq = urllib.request.Request('http://127.0.0.1:8787/api/v1' + path, method=method, data=json.dumps(body).encode() if body else None,
                                     headers={'Authorization': 'Bearer ' + tok, 'X-OnWebs-Scope': 'super', 'X-OnWebs-Actor': 'panel:e2e', 'Content-Type': 'application/json'})
@@ -151,10 +154,12 @@ def alerts(body):
     return re.findall(r'class="alert[^"]*">([^<]+)', body)
 
 
-def ws_open(host, origin, ticket=None):
-    """Minimal WebSocket client against the local nginx (TLS on 127.0.0.1:443)."""
-    ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
-    s = ctx.wrap_socket(socket.create_connection(('127.0.0.1', 443), 15), server_hostname=host)
+def ws_open(host, origin, ticket=None, sock=None):
+    """Minimal WebSocket client against the local nginx (TLS on 127.0.0.1:443), or on an already open socket."""
+    if sock is None:
+        ctx = ssl.create_default_context(); ctx.check_hostname = False; ctx.verify_mode = ssl.CERT_NONE
+        sock = ctx.wrap_socket(socket.create_connection(('127.0.0.1', 443), 15), server_hostname=host)
+    s = sock
     key = base64.b64encode(os.urandom(16)).decode()
     s.sendall(('GET /term/ws HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: %s\r\n'
                'Sec-WebSocket-Version: 13\r\nOrigin: %s\r\n\r\n' % (host, key, origin)).encode())
@@ -166,6 +171,15 @@ def ws_open(host, origin, ticket=None):
         head += b
     status = head.split(b' ', 2)[1] if head else b''
     return s, status.decode(), head.split(b'\r\n\r\n', 1)[1] if b'\r\n\r\n' in head else b''
+
+
+def ws_termd(host, origin):
+    """The same handshake straight to the terminal daemon's socket: nginx on 443 always passes the Host without a port,
+    so only this way can a Host with another port reach termd (v1.5 dropped the port and let it through)."""
+    u = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    u.settimeout(15)
+    u.connect('/run/onwebs-panel/term.sock')
+    return ws_open(host, origin, sock=u)
 
 
 def ws_send(s, data, op=2):
@@ -575,6 +589,12 @@ def v11(a, c, secret):
         s, stt, rest = ws_open(ADMIN, 'https://evil.example')
         check('terminal: foreign origin refused', stt == '403', stt)
         s.close()
+        s, stt, rest = ws_open(ADMIN, 'https://%s:8443' % ADMIN)
+        check('terminal: origin on another port refused', stt == '403', stt)
+        s.close()
+        s, stt, rest = ws_termd('%s:8443' % ADMIN, 'https://' + ADMIN)
+        check('terminal: Host on another port refused by termd itself', stt == '403', stt)
+        s.close()
         s, stt, rest = ws_open(ADMIN, 'https://' + ADMIN)
         check('terminal: websocket upgrade', stt == '101', stt)
         ws_send(s, json.dumps({'ticket': m.group(1), 'cols': 100, 'rows': 30}), 1)
@@ -649,6 +669,10 @@ def main():
     print('== CSRF / headers')
     st, hd, _ = a.req('POST', '/accounts/new', {'_csrf': 'bad', 'user': 'x'})
     check('POST with bad CSRF → 400', st == 400, st)
+    a.origin = 'https://%s:8443' % ADMIN   # v1.6: same host on another port is another site
+    st, hd, _ = a.req('POST', '/accounts/new', {'user': 'x'})
+    a.origin = None
+    check('POST with a valid token but an Origin on another port → 400', st == 400, st)
     st, hd, _ = a.req('GET', '/')
     check('CSP header', "default-src 'self'" in hd.get('content-security-policy', ''))
     check('HSTS header', 'max-age' in hd.get('strict-transport-security', ''))
