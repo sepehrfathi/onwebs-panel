@@ -3,8 +3,10 @@
   <div class="row wrap">
     <label>نام کاربری<input name="username" class="ltr short" required pattern="[a-z][a-z0-9._-]{2,31}"></label>
     <label>نام<input name="name" class="short" maxlength="60"></label>
+    <?php if (hosting_on()): ?>
     <label>نقش<select name="role" class="short" data-show="acct-pick"><option value="client">مشتری (یک اکانت)</option><option value="owner">مدیر سرور</option></select></label>
     <label id="acct-pick">اکانت<select name="account" class="short"><?php foreach ($accounts as $u => $a): ?><option value="<?= h($u) ?>"><?= h(($a['label'] ?? $u) . ' (' . $u . ')') ?></option><?php endforeach; ?></select></label>
+    <?php else: ?><input type="hidden" name="role" value="owner"><span class="muted small">نقش: مدیر سرور (این سرور میزبانی مشتری ندارد)</span><?php endif; ?>
   </div>
   <button class="btn primary">ساخت (رمز موقت نمایش داده می‌شود)</button>
 </form>

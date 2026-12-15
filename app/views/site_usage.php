@@ -42,12 +42,5 @@ $hostQ = $host !== '' ? '&host=' . rawurlencode($host) : '';
 </table></div></div>
 <?php endif; ?>
 
-<div class="grid2">
-  <?php foreach (['p' => 'صفحه‌های پربازدید', 'r' => 'از کجا آمده‌اند (ارجاع‌دهنده)', 'b' => 'مرورگرها', 'e' => 'صفحه‌های پیدانشده (۴۰۴)'] as $k => $title): $list = $m['tops'][$k] ?? []; ?>
-  <div class="card"><h2><?= $title ?></h2>
-    <?php if (!$list): ?><p class="muted">هنوز داده‌ای نیست.</p><?php else: ?><ul class="toplist">
-      <?php foreach ($list as [$key, $n]): ?><li><span class="<?= $k === 'b' ? '' : 'ltr' ?>"><?= h($key) ?></span><span><?= fa(number_format((int)$n)) ?></span></li><?php endforeach; ?></ul><?php endif; ?>
-  </div>
-  <?php endforeach; ?>
-</div>
+<?php $tops = $m['tops']; require __DIR__ . '/_visit_tops.php'; ?>
 <p class="muted small">بازدید صفحه = درخواست موفق صفحه (بدون فایل‌های css/js/تصویر و بدون ربات‌ها). بازدیدکننده‌ی یکتا با ترکیب IP و مرورگر شمرده می‌شود و چیزی از آن ذخیره‌ی دائمی نمی‌شود.</p>

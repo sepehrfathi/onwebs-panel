@@ -1,0 +1,56 @@
+[Unit]
+Description=OnWebs Panel remote agent (signed HTTPS calls from another server's panel to the local root helper)
+After=network-online.target onwebs-paneld.socket
+Wants=network-online.target
+Requires=onwebs-paneld.socket
+
+[Service]
+Type=simple
+User=onwebs-panel
+Group=onwebs-panel
+ExecStart=/usr/bin/python3 -I /usr/local/lib/onwebs-panel/onwebs-agent.py
+Environment=AGENT_PORT=@PORT@
+Environment=AGENT_ALLOW=@ALLOW@
+# certificate, key and shared secret are handed over by systemd (readable by this service only); the user needs no access
+# to /etc/letsencrypt or /etc/onwebs-panel/agent.secret
+LoadCredential=cert:@CERT@
+LoadCredential=key:@KEY@
+LoadCredential=secret:/etc/onwebs-panel/agent.secret
+Restart=on-failure
+RestartSec=3
+UMask=0077
+# hardening: the agent only reads its credentials and talks to the network and to /run/onwebs-panel/helper.sock
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+# only the allowed addresses reach the agent's sockets at all (kernel filter, on top of AGENT_ALLOW in the agent and ufw)
+IPAddressDeny=any
+IPAddressAllow=@ALLOW_SP@
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+SystemCallErrorNumber=EPERM
+MemoryMax=256M
+TasksMax=64
+
+[Install]
+WantedBy=multi-user.target

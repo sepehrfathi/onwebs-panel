@@ -3,11 +3,13 @@
 declare(strict_types=1);
 
 function owner_dashboard(): never {
-    $health = helper('sys.health');
-    $accounts = helper('acct.list');
-    try { $spark = helper('metrics.spark'); } catch (HelperError) { $spark = null; }
-    try { $mx = helper('metrics.rows', ['range' => '24h']); } catch (HelperError) { $mx = null; }
-    try { $net = helper('metrics.net'); } catch (HelperError) { $net = null; }
+    if (srv_all()) owner_overview();   // v1.6 part C: "همه" in the server switch (app/src/sites.php)
+    $rs = cur_server();   // v1.6: '' = this server; else a remote server of server.json (its health, usage and network)
+    try { $health = srv_helper('sys.health'); } catch (HelperError $e) { if ($rs !== '') remote_down($e, '/'); throw $e; }
+    $accounts = $rs === '' ? helper('acct.list') : [];
+    try { $spark = srv_helper('metrics.spark'); } catch (HelperError) { $spark = null; }
+    try { $mx = srv_helper('metrics.rows', ['range' => '24h']); } catch (HelperError) { $mx = null; }
+    try { $net = srv_helper('metrics.net'); } catch (HelperError) { $net = null; }
     render('owner_dashboard', ['title' => 'داشبورد', 'nav' => 'home', 'health' => $health, 'accounts' => $accounts, 'spark' => $spark, 'mx' => $mx, 'net' => $net]);
 }
 
@@ -31,7 +33,7 @@ function owner_create_account(): never {
         $pw = gen_password();
         db()->prepare('INSERT INTO users(username,role,account,name,pass_hash,must_change,created) VALUES(?,?,?,?,?,1,?)')
             ->execute([$args['user'], 'client', $args['user'], $args['label'], hash_pass($pw), date('Y-m-d H:i:s')]);
-        $_SESSION['once'] = ['title' => 'ورود مشتری', 'rows' => [['نشانی پنل', 'https://' . (conf()['client_host'] ?? 'panel')], ['نام کاربری', $args['user']], ['رمز موقت', $pw]]];
+        $_SESSION['once'] = ['title' => 'ورود مشتری', 'rows' => [['نشانی پنل', panel_url(conf()['client_host'] ?? 'panel')], ['نام کاربری', $args['user']], ['رمز موقت', $pw]]];
         $msg .= ' ورود مشتری هم ساخته شد.';
     }
     flash('ok', $msg);
@@ -135,7 +137,7 @@ function owner_users_post(): never {
         }
         activity('ساخت کاربر پنل ' . $username . ' (' . $role . ')', $account);
         $host = $role === 'owner' ? (conf()['admin_host'] ?? '') : (conf()['client_host'] ?? '');
-        $_SESSION['once'] = ['title' => 'کاربر جدید', 'rows' => [['نشانی پنل', 'https://' . $host], ['نام کاربری', $username], ['رمز موقت', $pw]]];
+        $_SESSION['once'] = ['title' => 'کاربر جدید', 'rows' => [['نشانی پنل', panel_url($host)], ['نام کاربری', $username], ['رمز موقت', $pw]]];
         redirect('/users');
     }
     $id = (int)post('id');
@@ -184,6 +186,9 @@ function owner_backups(): never {
 function owner_security(): never {
     $act = db()->query('SELECT * FROM activity ORDER BY id DESC LIMIT 150')->fetchAll();
     $auth = is_readable(PANEL_AUTH_LOG) ? array_slice(file(PANEL_AUTH_LOG, FILE_IGNORE_NEW_LINES) ?: [], -60) : [];
+    if (count($auth) < 60 && @is_readable(PANEL_AUTH_LOG . '.1')) {   // v1.6: just after a log rotation, the end of the previous file too
+        $auth = array_slice(array_merge(@file(PANEL_AUTH_LOG . '.1', FILE_IGNORE_NEW_LINES) ?: [], $auth), -60);
+    }
     render('owner_security', ['title' => 'مرکز امنیت', 'nav' => 'sec', 'bans' => helper('f2b.status'), 'activity' => $act,
         'authlog' => array_reverse($auth), 'audit' => array_reverse(helper('audit.tail'))]);
 }

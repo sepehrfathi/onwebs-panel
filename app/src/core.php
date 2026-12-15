@@ -2,7 +2,7 @@
 // OnWebs Panel — core: config, storage, sessions, CSRF, auth, TOTP, root-helper client, formatting.
 declare(strict_types=1);
 
-const PANEL_VERSION = '1.5.0';
+const PANEL_VERSION = '1.6.0';
 const PANEL_STATE = '/var/lib/onwebs-panel';
 const PANEL_DB = PANEL_STATE . '/panel.db';
 const PANEL_XFER = PANEL_STATE . '/xfer';
@@ -18,6 +18,28 @@ function conf(): array {
         $c = is_readable(PANEL_CONF) ? (json_decode((string)file_get_contents(PANEL_CONF), true) ?: []) : [];
     }
     return $c;
+}
+
+/** v1.6: false on a server that hosts no customer sites ("hosting": false in panel.json; the root helper enforces it). */
+function hosting_on(): bool { return (conf()['hosting'] ?? true) !== false; }
+
+/** v1.6: tie the session to the browser's IP address too (panel.json "session_bind_ip"). Default: on when the panel has a
+ *  port of its own, because browsers send a host name's cookies to every port of it, so a site on :443 of the same name
+ *  receives the panel's session cookie; off on 443 (as before). */
+function session_bind_ip(): bool {
+    $c = conf();
+    return (bool)($c['session_bind_ip'] ?? ((int)($c['admin_port'] ?? 443) !== 443));
+}
+
+/** What a session is bound to: browser (User-Agent), panel role, and with session_bind_ip() the client address. */
+function session_fp(): string {
+    return hash('sha256', ($_SERVER['HTTP_USER_AGENT'] ?? '') . '|' . role() . (session_bind_ip() ? '|' . client_ip() : ''));
+}
+
+/** Address of the panel for people to type: the owner or client host, with the port when the panel is not on 443. */
+function panel_url(string $host): string {
+    $p = (int)(conf()['admin_port'] ?? 443);
+    return 'https://' . $host . ($p > 0 && $p !== 443 ? ':' . $p : '');
 }
 
 function db(): PDO {
@@ -68,6 +90,27 @@ function role(): string {           // set by nginx per vhost: "admin" or "clien
     return $r === 'admin' ? 'admin' : 'client';
 }
 
+/** "https://host[:port]" of a URL in lower case, the default port 443 left out; '' when it is not an https URL with a plain host. */
+function https_origin(string $url): string {
+    $p = parse_url($url);
+    if (!is_array($p) || strtolower($p['scheme'] ?? '') !== 'https' || !preg_match('/^[A-Za-z0-9.-]+$/', $p['host'] ?? '')
+        || isset($p['user']) || isset($p['pass'])) return '';
+    $port = (int)($p['port'] ?? 443);
+    return 'https://' . strtolower($p['host']) . ($port === 443 ? '' : ':' . $port);
+}
+
+/** This panel's own origin, from the Host the browser used (it carries the port when the panel is not on 443). */
+function self_origin(): string {
+    $h = (string)($_SERVER['HTTP_HOST'] ?? '');
+    return preg_match('/^[A-Za-z0-9.-]+(:\d{1,5})?$/', $h) ? https_origin('https://' . $h) : '';
+}
+
+/** True when $url (an Origin or Referer) is this panel: same scheme, host and port. */
+function same_origin(string $url): bool {
+    $o = https_origin($url);
+    return $o !== '' && $o === self_origin();
+}
+
 function client_ip(): string { return (string)($_SERVER['REMOTE_ADDR'] ?? '-'); }
 
 function h(?string $s): string { return htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8'); }
@@ -104,8 +147,7 @@ function start_session(): void {
     $idle = role() === 'admin' ? 1800 : 3600;
     $now = time();
     if (!empty($_SESSION['uid'])) {
-        $fp = hash('sha256', ($_SERVER['HTTP_USER_AGENT'] ?? '') . '|' . role());
-        if (($_SESSION['fp'] ?? '') !== $fp || $now - ($_SESSION['seen'] ?? 0) > $idle || $now - ($_SESSION['born'] ?? 0) > 43200) {
+        if (($_SESSION['fp'] ?? '') !== session_fp() || $now - ($_SESSION['seen'] ?? 0) > $idle || $now - ($_SESSION['born'] ?? 0) > 43200) {
             $_SESSION = [];
             session_regenerate_id(true);
             flash('warn', 'نشست شما منقضی شد؛ دوباره وارد شوید.');
@@ -125,7 +167,7 @@ function check_csrf(): void {
     if ($_SERVER['REQUEST_METHOD'] !== 'POST') return;
     $ok = isset($_POST['_csrf']) && is_string($_POST['_csrf']) && hash_equals(csrf_token(), $_POST['_csrf']);
     $origin = $_SERVER['HTTP_ORIGIN'] ?? '';
-    if ($origin !== '' && parse_url($origin, PHP_URL_HOST) !== ($_SERVER['HTTP_HOST'] ?? '')) $ok = false;
+    if ($origin !== '' && !same_origin($origin)) $ok = false;   // scheme + host + port (an explicit :443 counts as none)
     if (!$ok) {
         http_response_code(400);
         exit('درخواست نامعتبر (CSRF). صفحه را دوباره باز کنید.');
@@ -271,6 +313,46 @@ function helper(string $op, array $args = []): mixed {
     return $r['data'];
 }
 
+// ---------- v1.6: servers listed in /etc/onwebs-panel/server.json (read by the root helper, PHP never sees the file) ----------
+/** ['configured' => bool, 'error' => ?string, 'local' => ?{name,label}, 'remotes' => [{name,label}]], cached a minute per session. */
+function servers(): array {
+    $c = $_SESSION['srv_list'] ?? null;
+    if (!is_array($c) || ($c[0] ?? 0) < time() - 60) {
+        try { $d = helper('srv.servers'); } catch (HelperError) { $d = null; }
+        $c = [time(), is_array($d) ? $d : ['configured' => false, 'error' => null, 'local' => null, 'remotes' => []]];
+        $_SESSION['srv_list'] = $c;
+    }
+    return $c[1];
+}
+
+/** '' = this server, else the name of a remote server chosen with the switcher (dashboard, reports and the server page only). */
+function cur_server(): string {
+    $s = (string)($_SESSION['srv'] ?? '');
+    if ($s === '' || $s === '*') return '';   // '*' = all servers (v1.6 part C, see srv_all()); pages that show one server use this one
+    foreach (servers()['remotes'] ?? [] as $r) if (($r['name'] ?? '') === $s) return $s;
+    unset($_SESSION['srv']);
+    return '';
+}
+
+/** v1.6 part C: true when the owner chose "all servers" in the switcher (dashboard, reports, server and sites pages). */
+function srv_all(): bool {
+    return ($_SESSION['srv'] ?? '') === '*' && !empty(servers()['remotes']);
+}
+
+/** Name to show for the chosen server. */
+function cur_server_label(): string {
+    $sv = servers(); $s = cur_server();
+    if ($s === '') return (string)($sv['local']['label'] ?? 'این سرور');
+    foreach ($sv['remotes'] as $r) if ($r['name'] === $s) return (string)$r['label'];
+    return $s;
+}
+
+/** helper() on the chosen server: locally, or through the root helper's "remote" op (signed HTTPS to that server's agent). */
+function srv_helper(string $op, array $args = []): mixed {
+    $s = cur_server();
+    return $s === '' ? helper($op, $args) : helper('remote', ['server' => $s, 'op' => $op, 'args' => (object)$args]);
+}
+
 function tr_error(string $e): string {
     $map = [
         'domain already served on this server' => 'این دامنه همین الان روی سرور تعریف شده است.',
@@ -319,6 +401,46 @@ function tr_error(string $e): string {
         'cannot delete home' => 'پوشه‌ی اصلی اکانت حذف نمی‌شود.',
         'invalid docroot' => 'نام پوشه نامعتبر است.',
         'invalid range' => 'بازه نامعتبر است.',
+        'hosting features are off on this server' => 'امکانات میزبانی (اکانت، دامنه، سایت، دیتابیس، فایل، ترمینال و…) روی این سرور خاموش است.',
+    ];
+    $map += [   // v1.6: server page and remote servers
+        'no server configuration' => 'برای این سرور فایل پیکربندی ‎/etc/onwebs-panel/server.json‎ تعریف نشده است.',
+        'unit not configured' => 'این سرویس در فهرست سرویس‌های این سرور (server.json) نیست.',
+        'unit not allowed' => 'این سرویس از پنل قابل راه‌اندازی دوباره نیست.',
+        'unit is managed on the server page' => 'این سرویس از صفحه‌ی «سرور» مدیریت می‌شود (با تایپ نام برای تأیید).',
+        'logs not allowed for this unit' => 'نمایش لاگ این سرویس در پیکربندی سرور بسته است.',
+        'action not allowed for this unit' => 'این کار برای این سرویس در پیکربندی سرور مجاز نیست.',
+        'confirmation does not match the name' => 'نام را برای تأیید درست تایپ نکردید.',
+        'containers are not enabled' => 'مدیریت کانتینرها روی این سرور روشن نیست.',
+        'action not allowed for containers' => 'این کار برای کانتینرها در پیکربندی سرور مجاز نیست.',
+        'container not allowed' => 'این کانتینر در فهرست مجاز پیکربندی سرور نیست.',
+        'unknown container' => 'کانتینری با این نام پیدا نشد.',
+        'incus not installed' => 'Incus روی این سرور نصب نیست.',
+        'unknown server' => 'این سرور در پیکربندی (server.json) نیست.',
+        'op not allowed on a remote server' => 'این کار روی سرور دیگر مجاز نیست.',
+        'invalid args' => 'ورودی نامعتبر است.',
+        'request too large' => 'درخواست بیش از اندازه بزرگ است.',
+        'remote: certificate check failed' => 'گواهی HTTPS سرور دیگر تأیید نشد (نام سرور یا صادرکننده‌ی گواهی با پیکربندی نمی‌خواند).',
+        'remote: timeout' => 'سرور دیگر به‌موقع پاسخ نداد (۲۰ ثانیه).',
+        'remote: no answer in time, the action may still be running there' => 'سرور دیگر به‌موقع پاسخ نداد؛ ممکن است کار آنجا شروع شده باشد و هنوز ادامه داشته باشد. چند ثانیه‌ی دیگر صفحه را تازه کنید و وضعیت را ببینید، و پیش از آن دوباره امتحان نکنید.',
+        'remote: CA file missing or invalid' => 'فایل CA این سرور (ca_file در server.json) پیدا نشد یا معتبر نیست؛ باید مال root باشد و فقط root بتواند در آن بنویسد.',
+        'panel.json is not valid JSON' => 'فایل تنظیمات پنل (‎/etc/onwebs-panel/panel.json‎) خراب است (JSON معتبر نیست)؛ تا درست شود، کارهای میزبانی انجام نمی‌شود.',
+        'remote: TLS error' => 'اتصال امن (TLS) به سرور دیگر برقرار نشد.',
+        'remote: unreachable' => 'سرور دیگر در دسترس نیست (خاموش است، پورت عامل بسته است یا دیوار آتش اجازه نمی‌دهد).',
+        'remote: bad answer' => 'پاسخ نامعتبر از سرور دیگر.',
+        'remote: answer too large' => 'پاسخ سرور دیگر بیش از اندازه بزرگ بود.',
+        'remote: signature or clock refused' => 'سرور دیگر درخواست را نپذیرفت: کلید مشترک دو سرور یکی نیست یا ساعتشان بیش از یک دقیقه اختلاف دارد.',
+        'remote: op not allowed there' => 'این کار روی سرور دیگر مجاز نیست.',
+        'remote: request too large' => 'درخواست برای سرور دیگر بیش از اندازه بزرگ است.',
+        'remote: rate limited' => 'درخواست‌ها به سرور دیگر زیاد بوده؛ چند دقیقه‌ی دیگر دوباره امتحان کنید.',
+        'remote: helper unavailable there' => 'سرویس مدیریت روی سرور دیگر در دسترس نیست.',
+        'remote: secret file missing' => 'فایل کلید مشترک این سرور پیدا نشد.',
+        'remote: secret file must be owned by root with mode 0600' => 'فایل کلید مشترک باید مال root و با دسترسی 0600 باشد.',
+        'remote: secret file is empty or invalid' => 'فایل کلید مشترک خالی یا نامعتبر است.',
+    ];
+    $map += [   // v1.6 part C: sites and the all-servers overview
+        'site not configured' => 'این سایت در فهرست سایت‌های این سرور (بخش sites در server.json) نیست.',
+        'root only' => 'این کار فقط از خط فرمان root روی خود سرور انجام می‌شود.',
     ];
     if (isset($map[$e])) return $map[$e];
     if (str_starts_with($e, 'plan limit reached: ')) {
@@ -326,6 +448,8 @@ function tr_error(string $e): string {
         return 'به سقف پکیج رسیده‌اید: ' . (['domains' => 'تعداد دامنه', 'dbs' => 'تعداد دیتابیس', 'apps' => 'تعداد اپ Node'][$k] ?? $k) . '. برای بیشتر، پکیج را ارتقا دهید.';
     }
     if (str_starts_with($e, 'name must start with ') || str_starts_with($e, 'user must start with ')) return 'نام باید با ' . substr($e, strrpos($e, ' ') + 1) . ' شروع شود.';
+    if (str_starts_with($e, 'server.json: ')) return 'فایل پیکربندی سرور (‎/etc/onwebs-panel/server.json‎) نامعتبر است: ' . substr($e, 13);
+    if (str_starts_with($e, 'remote: HTTP ')) return 'سرور دیگر خطای HTTP ' . fa(substr($e, 13)) . ' داد.';
     return 'خطا: ' . $e;
 }
 
@@ -368,6 +492,14 @@ function jdate(int|string|null $t, bool $time = true): string {
     if (!$ts) return '—';
     [$y, $m, $d] = g2j((int)date('Y', $ts), (int)date('n', $ts), (int)date('j', $ts));
     return fa(sprintf('%04d/%02d/%02d', $y, $m, $d) . ($time ? date(' H:i', $ts) : ''));
+}
+
+/** "۵ دقیقه پیش" / "۳ ساعت دیگر" */
+function ago_fa(?int $ts): string {
+    if (!$ts) return '—';
+    $d = time() - $ts; $s = abs($d);
+    $txt = $s < 60 ? 'چند ثانیه' : ($s < 3600 ? fa(intdiv($s, 60)) . ' دقیقه' : ($s < 86400 ? fa(intdiv($s, 3600)) . ' ساعت' : fa(intdiv($s, 86400)) . ' روز'));
+    return $txt . ($d >= 0 ? ' پیش' : ' دیگر');
 }
 
 function pct(?int $used, ?int $total): int { return ($used !== null && $total) ? (int)min(100, round($used * 100 / $total)) : 0; }

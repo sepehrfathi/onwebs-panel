@@ -1,7 +1,8 @@
 <?php
 // Passkeys (WebAuthn) without third-party code: minimal CBOR, COSE→PEM, and the checks of WebAuthn L2 §7.1/§7.2
 // that matter for a first-party login (no attestation trust: attestation "none").
-// Relying party = the panel hostname itself (admin.* and panel.* are separate RPs), origin must be https://<that host>.
+// Relying party = the panel hostname itself (admin.* and panel.* are separate RPs), origin must be https://<that host>
+// (with :port when the panel listens on a port other than 443; the RP id never carries a port).
 declare(strict_types=1);
 
 const PASSKEY_MAX = 3;
@@ -99,8 +100,25 @@ function cose_to_pem(array $k): array {
 // ---------- ceremony pieces ----------
 function wa_rp_id(): string {
     $h = strtolower((string)($_SERVER['HTTP_HOST'] ?? ''));
-    if (!preg_match('/^[a-z0-9.-]+$/', $h)) throw new WebAuthnError('bad host');
-    return $h;
+    if (!preg_match('/^([a-z0-9.-]+)(:\d{1,5})?$/', $h, $m)) throw new WebAuthnError('bad host');
+    return $m[1];
+}
+
+/** Origin the browser must report: https://<Host as typed>, :443 left out. */
+function wa_origin(): string {
+    $o = self_origin();
+    if ($o === '') throw new WebAuthnError('bad host');
+    return $o;
+}
+
+/** Send ceremony options to the browser; a host that cannot be a relying party gets a clean error, not a 500. */
+function wa_options_out(callable $make): never {
+    try {
+        $o = $make();
+    } catch (WebAuthnError) {
+        json_out(['error' => 'Passkey روی این نشانی پنل کار نمی‌کند.'], 400);
+    }
+    json_out($o);
 }
 
 /** New single-use challenge bound to this session and purpose (2 minutes). */
@@ -122,7 +140,7 @@ function wa_client_data(string $cdj, string $type, string $challenge): void {
     if (!is_array($c)) throw new WebAuthnError('bad clientData');
     if (($c['type'] ?? '') !== $type) throw new WebAuthnError('wrong ceremony');
     if (!hash_equals($challenge, (string)($c['challenge'] ?? ''))) throw new WebAuthnError('challenge mismatch');
-    if (($c['origin'] ?? '') !== 'https://' . wa_rp_id()) throw new WebAuthnError('origin mismatch');
+    if (($c['origin'] ?? '') !== wa_origin()) throw new WebAuthnError('origin mismatch');
     if (!empty($c['crossOrigin'])) throw new WebAuthnError('cross-origin');
 }
 

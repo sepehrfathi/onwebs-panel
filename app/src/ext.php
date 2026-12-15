@@ -9,11 +9,13 @@ function cur_range(): string {
 }
 
 function owner_reports(): never {
+    if (srv_all()) owner_reports_all();   // v1.6 part C: "همه" in the server switch (app/src/sites.php)
     $r = cur_range();
-    $m = helper('metrics.sys', ['range' => $r]);
-    try { $mx = helper('metrics.rows', ['range' => in_array($r, ['24h'], true) ? '24h' : '7d']); } catch (HelperError) { $mx = null; }
+    $rs = cur_server();   // v1.6: reports of a remote server of server.json (no accounts there)
+    try { $m = srv_helper('metrics.sys', ['range' => $r]); } catch (HelperError $e) { if ($rs !== '') remote_down($e, '/reports'); throw $e; }
+    try { $mx = srv_helper('metrics.rows', ['range' => in_array($r, ['24h'], true) ? '24h' : '7d']); } catch (HelperError) { $mx = null; }
     render('owner_reports', ['title' => 'گزارش‌ها و پیش‌بینی مصرف', 'nav' => 'reports', 'm' => $m, 'range' => $r,
-        'accounts' => helper('acct.list'), 'verdict' => capacity_verdict($m), 'mx' => $mx]);
+        'accounts' => $rs === '' ? helper('acct.list') : [], 'verdict' => capacity_verdict($m), 'mx' => $mx]);
 }
 
 /** Plain-language capacity assessment from the collected numbers: [[level, text], ...] */
@@ -45,6 +47,25 @@ function capacity_verdict(array $m): array {
         else $txt .= 'رشد محسوسی ندارد.';
         $lvl = $pc > 85 || (($d['days_left'] ?? 9999) < 30) ? 'bad' : ($pc > 70 || (($d['days_left'] ?? 9999) < 90) ? 'warn' : 'good');
         $out[] = [$lvl, $txt];
+    }
+    foreach ($f['disks'] ?? [] as $k) {   // v1.6: the disks listed in server.json, bytes and inodes
+        if ($k['path'] === '/' && $d) continue;   // already above
+        if (empty($k['mounted'])) { $out[] = ['bad', 'دیسک ' . $k['path'] . ': وصل نیست (mount نشده).']; continue; }
+        $pc = $k['used'] * 100 / max(1, $k['total']);
+        $bf = $k['bytes_fc'] ?? null;
+        $txt = 'دیسک ' . $k['path'] . ': ' . size_fa((int)$k['used']) . ' از ' . size_fa((int)$k['total']) . ' (' . fa(round($pc)) . '٪). '
+            . (isset($bf['days_left']) ? 'با رشد فعلی (روزانه ' . size_fa((int)$bf['per_day']) . ') حدود ' . days_fa((int)$bf['days_left']) . ' دیگر پر می‌شود.' : ($bf ? 'رشد محسوسی ندارد.' : ''));
+        $lvl = $pc > 85 || (($bf['days_left'] ?? 9999) < 30) ? 'bad' : ($pc > 70 || (($bf['days_left'] ?? 9999) < 90) ? 'warn' : 'good');
+        $out[] = [$lvl, $txt];
+    }
+    foreach ($f['disks'] ?? [] as $k) {
+        if (empty($k['mounted']) || empty($k['files'])) continue;
+        $ip = $k['fused'] * 100 / max(1, $k['files']);
+        $if = $k['inodes_fc'] ?? null;
+        if ($ip < 50 && !isset($if['days_left'])) continue;   // inodes only when they matter
+        $lvl = $ip > 85 || (($if['days_left'] ?? 9999) < 30) ? 'bad' : ($ip > 70 || (($if['days_left'] ?? 9999) < 90) ? 'warn' : 'good');
+        $out[] = [$lvl, 'تعداد فایل (inode) روی ' . $k['path'] . ': ' . fa(round($ip)) . '٪ مصرف شده'
+            . (isset($if['days_left']) ? '؛ با روند فعلی حدود ' . days_fa((int)$if['days_left']) . ' دیگر تمام می‌شود.' : '.')];
     }
     $t = $f['traffic'] ?? [];
     if (!empty($t['this_week_pv']) && !empty($t['last_week_pv'])) {
@@ -202,10 +223,12 @@ function apps_post(array $ctx): never {
     switch (post('do')) {
         case 'create':
             $d = mb_strtolower(preg_replace('#^(https?://)?(www\.)?#', '', $d));
-            helper('app.create', ['user' => $u, 'domain' => $d, 'dir' => post('dir') ?: $d, 'entry' => post('entry') ?: 'app.js',
+            $x = helper('app.create', ['user' => $u, 'domain' => $d, 'dir' => post('dir') ?: $d, 'entry' => post('entry') ?: 'app.js',
                 'mem_mb' => (int)fa_to_en(post('mem_mb', '512')), 'node' => post('node')]);
             activity('ساخت اپ Node برای ' . $d, $u);
-            flash('ok', 'اپ ' . $d . ' ساخته و روشن شد. حالا DNS دامنه را به سرور بدهید و SSL بگیرید.');
+            $st = (string)($x['state'] ?? 'active');   // the helper says whether the unit started (it is created either way)
+            if (in_array($st, ['active', 'activating', 'reloading'], true)) flash('ok', 'اپ ' . $d . ' ساخته و روشن شد. حالا DNS دامنه را به سرور بدهید و SSL بگیرید.');
+            else flash('warn', 'اپ ' . $d . ' ساخته شد ولی روشن نشد (وضعیت: ' . $st . ')؛ لاگ اپ را ببینید و بعد آن را روشن کنید. DNS دامنه را به سرور بدهید و SSL بگیرید.');
             redirect($ctx['base'] . '/apps?app=' . rawurlencode($d));
         case 'action':
             $st = helper('app.action', ['user' => $u, 'domain' => $d, 'do' => post('act')]);
@@ -323,7 +346,7 @@ function term_issue(array $ctx): string {
 function terminal_passkey(array $ctx): never {
     $me = current_user();
     if (too_many_attempts($me['username'])) json_out(['error' => 'تلاش‌های ناموفق زیاد بود؛ کمی بعد دوباره امتحان کنید.'], 429);
-    if (post('a') === 'options') json_out(wa_get_options('term', array_column(passkeys_of((int)$me['id']), 'cred_id')));
+    if (post('a') === 'options') wa_options_out(fn() => wa_get_options('term', array_column(passkeys_of((int)$me['id']), 'cred_id')));
     try {
         [$pk, , $cnt] = wa_verify_get('term', $_POST, 'passkey_find');
         if ((int)$pk['user_id'] !== (int)$me['id']) throw new WebAuthnError('passkey of another user');
@@ -352,9 +375,17 @@ function csv_send(string $name, array $head, array $rows): never {
     $o = fopen('php://output', 'w');
     fwrite($o, "\xEF\xBB\xBF");   // BOM so Excel opens Persian text correctly
     fputcsv($o, $head, ',', '"', '');
-    foreach ($rows as $r) fputcsv($o, array_map(fn($v) => is_float($v) ? round($v, 2) : $v, $r), ',', '"', '');
+    foreach ($rows as $r) fputcsv($o, array_map('csv_cell', $r), ',', '"', '');
     fclose($o);
     exit;
+}
+
+/** One CSV cell: floats rounded; text that a spreadsheet would run as a formula (= + - @ tab CR first) gets a leading '
+ *  (names can come from another server or from server.json). */
+function csv_cell(mixed $v): mixed {
+    if (is_float($v)) return round($v, 2);
+    if (is_string($v) && $v !== '' && strpbrk($v[0], "=+-@\t\r") !== false) return "'" . $v;
+    return $v;
 }
 
 function mb_(?float $b): ?float { return $b === null ? null : round($b / 1048576, 1); }
@@ -365,7 +396,9 @@ function export_csv_page(array $ctx): never {
     $stamp = date('Ymd-Hi');
     if ($ctx['acct'] === '*') {   // owner, whole server
         if (role() !== 'admin') throw new HelperError('دسترسی ندارید.');
-        $m = helper('metrics.sys', ['range' => $r]);
+        $rs = cur_server();   // v1.6: services and the time series can come from a remote server; accounts, sites and URLs are local
+        $m = in_array($what, ['services', 'sys'], true) ? srv_helper('metrics.sys', ['range' => $r]) : helper('metrics.sys', ['range' => $r]);
+        if ($rs !== '' && in_array($what, ['services', 'sys'], true)) $stamp = $rs . '-' . $stamp;
         switch ($what) {
             case 'summary':
                 $rows = []; $T = [0, 0, 0];
@@ -381,8 +414,14 @@ function export_csv_page(array $ctx): never {
                 csv_send("onwebs-sites-$r-$stamp", ['دامنه', 'اکانت', 'بازدید صفحه', 'بازدیدکننده', 'درخواست', 'ترافیک (بایت)', 'ترافیک (مگابایت)', 'خطای 5xx'],
                     array_map(fn($s) => [$s['host'], $s['acct'], (int)$s['pv'], (int)$s['uv'], (int)$s['req'], (int)$s['bytes'], mb_((float)$s['bytes']), (int)$s['s5']], $m['sites']));
             case 'services':
-                csv_send("onwebs-services-$r-$stamp", ['سرویس', 'CPU الان (%)', 'CPU میانگین (%)', 'رم الان (MB)', 'رم میانگین (MB)', 'بیشینه‌ی رم (MB)'],
-                    array_map(fn($s) => [$s['unit'], $s['cpu'], $s['cpu_avg'] ?? null, mb_($s['mem']), mb_($s['mem_avg'] ?? null), mb_($s['mem_max'] ?? null)], $m['units']));
+                $rows = array_map(fn($s) => [$s['unit'], $s['cpu'], $s['cpu_avg'] ?? null, mb_($s['mem']), mb_($s['mem_avg'] ?? null), mb_($s['mem_max'] ?? null)], $m['units']);
+                $head = ['سرویس', 'CPU الان (%)', 'CPU میانگین (%)', 'رم الان (MB)', 'رم میانگین (MB)', 'بیشینه‌ی رم (MB)'];
+                if (isset($m['labels'])) {   // v1.6, with server.json: + the names given there (containers as ct:<name>)
+                    $lb = $m['labels'];
+                    $rows = array_map(fn($x) => array_merge([$x[0], $lb[$x[0]] ?? (str_starts_with((string)$x[0], 'ct:') ? 'کانتینر ' . substr((string)$x[0], 3) : '')], array_slice($x, 1)), $rows);
+                    array_splice($head, 1, 0, ['نام']);
+                }
+                csv_send("onwebs-services-$r-$stamp", $head, $rows);
             case 'sys':
                 csv_send("onwebs-server-$r-$stamp", ['زمان', 'تاریخ شمسی', 'CPU (%)', 'load', 'رم (MB)', 'سواپ (MB)', 'دیسک (MB)', 'دریافت شبکه (B/s)', 'ارسال شبکه (B/s)', 'خواندن دیسک (B/s)', 'نوشتن دیسک (B/s)'],
                     array_map(fn($x) => [date('Y-m-d H:i', (int)$x[0]), jdate((int)$x[0]), $x[1], $x[2], mb_($x[3]), mb_($x[5]), mb_($x[6]), $x[8], $x[9], $x[10], $x[11]], $m['sys']));

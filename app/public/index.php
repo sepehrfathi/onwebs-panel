@@ -9,6 +9,8 @@ require __DIR__ . '/../src/site.php';
 require __DIR__ . '/../src/mail.php';
 require __DIR__ . '/../src/charts.php';
 require __DIR__ . '/../src/ext.php';
+require __DIR__ . '/../src/server.php';
+require __DIR__ . '/../src/sites.php';
 
 security_headers();
 start_session();
@@ -16,8 +18,16 @@ check_csrf();
 
 $path = route_path();
 $m = $_SERVER['REQUEST_METHOD'];
+// v1.6: on a server without hosting ("hosting": false) the client panel and the account pages do not exist
+$hostingPages = ['/accounts/new', '/plans', '/urls', '/terminal', '/backups'];
+$noHosting = !hosting_on() && !in_array($path, ['/healthz', '/brand.css'], true)
+    && (role() !== 'admin' || in_array($path, $hostingPages, true) || str_starts_with($path, '/account/'));
 
 try {
+    if ($noHosting && role() !== 'admin') {   // no client panel at all, not even its login page
+        http_response_code(404);
+        render('error', ['title' => 'پنل میزبانی خاموش است', 'msg' => 'روی این سرور میزبانی سایت فعال نیست؛ پنل مشتری وجود ندارد.', 'bare' => true]);
+    }
     // ----- public -----
     if ($path === '/login') { $m === 'POST' ? do_login() : show_login(); }
     if ($path === '/login/2fa') { $m === 'POST' ? do_login_2fa() : show_login_2fa(); }
@@ -42,6 +52,10 @@ try {
     if ($path === '/security/2fa' && $m === 'POST') do_2fa();
     if ($path === '/security/passkey' && $m === 'POST') do_passkey();
 
+    if ($noHosting) {
+        http_response_code(404);
+        render('error', ['title' => 'این بخش خاموش است', 'msg' => 'امکانات میزبانی (اکانت‌ها، پکیج‌ها، URL Manager، ترمینال و بکاپ اکانت‌ها) روی این سرور خاموش است.']);
+    }
     if (role() === 'admin') {
         if ($path === '/') owner_dashboard();
         if ($path === '/accounts/new') { $m === 'POST' ? owner_create_account() : owner_new_account(); }
@@ -51,6 +65,11 @@ try {
         if ($path === '/settings') { $m === 'POST' ? owner_settings_post() : owner_settings(); }
         if ($path === '/svc' && $m === 'POST') owner_svc_post();
         if ($path === '/reports') owner_reports();
+        if ($path === '/server') { $m === 'POST' ? owner_server_post() : owner_server(); }   // v1.6: server.json
+        if ($path === '/server/switch' && $m === 'POST') owner_server_switch();
+        if ($path === '/sites') owner_sites();               // v1.6 part C: visits of existing sites ("sites" in server.json)
+        if ($path === '/sites/view') owner_site_view();
+        if ($path === '/sites/export') owner_site_export();
         if ($path === '/export') export_csv_page(['acct' => '*', 'base' => '', 'isOwner' => true]);
         if ($path === '/terminal') { $m === 'POST' ? owner_terminal_post() : owner_terminal(); }
         if ($path === '/plans') { $m === 'POST' ? owner_plans_post() : owner_plans(); }
@@ -72,9 +91,8 @@ try {
 } catch (HelperError $e) {
     if ($m === 'POST') {
         flash('error', $e->getMessage());
-        $back = $_SERVER['HTTP_REFERER'] ?? '/';
-        $host = parse_url($back, PHP_URL_HOST);
-        redirect($host === ($_SERVER['HTTP_HOST'] ?? '') ? (string)parse_url($back, PHP_URL_PATH) . (($qq = parse_url($back, PHP_URL_QUERY)) ? '?' . $qq : '') : '/');
+        $back = (string)($_SERVER['HTTP_REFERER'] ?? '/');
+        redirect(same_origin($back) ? (string)parse_url($back, PHP_URL_PATH) . (($qq = parse_url($back, PHP_URL_QUERY)) ? '?' . $qq : '') : '/');
     }
     http_response_code(500);
     render('error', ['title' => 'خطا', 'msg' => $e->getMessage()]);

@@ -3,7 +3,7 @@
 # Listens on a systemd-provided unix socket. Only the panel's uid (and root, for CLI tests) may connect.
 # One JSON request per connection: {"op": "...", "args": {...}, "actor": "..."} -> {"ok": true, "data": ...} | {"ok": false, "error": "..."}
 # Every op is in OPS (allowlist); every argument is validated; every call is written to the audit log (secrets redacted).
-import base64, datetime, fcntl, grp, hashlib, json, os, pwd, re, secrets, shutil, socket, stat, struct, subprocess, sys, tarfile, threading, time, zipfile
+import base64, datetime, fcntl, grp, hashlib, json, math, os, pwd, re, secrets, shutil, socket, stat, struct, subprocess, sys, tarfile, threading, time, zipfile
 
 ETC = '/etc/onwebs-panel'
 REG = ETC + '/accounts.json'
@@ -101,6 +101,21 @@ def save_reg(r):
 
 def conf():
     return load_json(CONF, {})
+
+
+def hosting_flag():
+    """v1.6: True (default), False ("hosting": false in the root-owned panel.json: a server that hosts no customer sites),
+    or None when panel.json cannot be read as a JSON object."""
+    try:
+        c = conf()
+    except (ValueError, OSError):
+        return None
+    return c.get('hosting', True) is not False if isinstance(c, dict) else None
+
+
+def hosting_on():
+    """Hosting work is allowed only when it is on for sure: a broken panel.json refuses it rather than guess."""
+    return hosting_flag() is True
 
 
 def acct(args, key='user'):
@@ -453,7 +468,7 @@ def unit_state(u):
 
 
 def op_sys_health(args, actor):
-    out = [{'unit': u, 'state': unit_state(u)} for u in tracked_units()]
+    out = [{'unit': u, 'state': unit_state(u)} for u in tracked_units(hosting_on())]
     la = os.getloadavg()
     mem = {}
     for l in open('/proc/meminfo'):
@@ -461,15 +476,25 @@ def op_sys_health(args, actor):
         mem[k] = int(v.split()[0]) * 1024
     st = os.statvfs('/')
     up = float(open('/proc/uptime').read().split()[0])
-    return {'units': out, 'load': la, 'cpus': os.cpu_count(), 'mem_total': mem['MemTotal'], 'mem_avail': mem['MemAvailable'],
-            'swap_total': mem['SwapTotal'], 'swap_free': mem['SwapFree'],
-            'disk_total': st.f_blocks * st.f_frsize, 'disk_free': st.f_bavail * st.f_frsize, 'uptime': int(up),
-            'kernel': os.uname().release, 'hostname': os.uname().nodename}
+    res = {'units': out, 'load': la, 'cpus': os.cpu_count(), 'mem_total': mem['MemTotal'], 'mem_avail': mem['MemAvailable'],
+           'swap_total': mem['SwapTotal'], 'swap_free': mem['SwapFree'],
+           'disk_total': st.f_blocks * st.f_frsize, 'disk_free': st.f_bavail * st.f_frsize, 'uptime': int(up),
+           'kernel': os.uname().release, 'hostname': os.uname().nodename}
+    sc, err = server_conf_safe()
+    return srv_health(res, sc, err) if sc is not None or err else res   # v1.6: + configured services and disks (server.json)
 
 
 def op_svc_restart(args, actor):
     u = s(args, 'unit', RE_UNIT)
-    allowed = set(CORE_UNITS) | {x['unit'] for x in op_sys_health({}, actor)['units']}
+    sc, err = server_conf_safe()
+    if err:
+        raise Bad(err)
+    if sc and sc['services']:   # v1.6: server.json decides; its units are restarted only on the server page (typed confirmation)
+        if any(u in (x['unit'], unit_base(x['unit'])) for x in sc['services']):
+            raise Bad('unit is managed on the server page')
+        allowed = set(tracked_units(hosting_on())) - set(CORE_UNITS)   # hosting units (Node apps, registry units) as before; none with hosting off
+    else:
+        allowed = set(CORE_UNITS) | {x['unit'] for x in op_sys_health({}, actor)['units']}
     if u not in allowed:
         raise Bad('unit not allowed')
     if u in ('nginx', 'apache2'):
@@ -632,7 +657,7 @@ server {{
     listen [::]:80;
     server_name {names};
     access_log /var/log/nginx/{slug}.access.log;
-    include snippets/onwebs-traffic.conf;
+    {traffic}
     error_log  /var/log/nginx/{slug}.error.log warn;
     client_max_body_size 128m;
     limit_conn onwebs_conn 80;
@@ -646,6 +671,17 @@ server {{
     }}
 }}
 """
+
+
+def traffic_include():
+    """The traffic-log line of a new hosting vhost: the query-free snippet when it is installed (TRAFFIC_LOG=noq), else the
+    v1.1 one (TRAFFIC_LOG=1), else none (TRAFFIC_LOG=0: an include of a missing file would fail nginx -t). Both snippets
+    write the same columns to the same file, so the visit parser reads either."""
+    for sn in ('snippets/onwebs-traffic-noq.conf', 'snippets/onwebs-traffic.conf'):
+        if os.path.isfile('/etc/nginx/' + sn):
+            return 'include %s;' % sn
+    return '# no traffic log on this server (TRAFFIC_LOG=0)'
+
 
 WELCOME = """<!doctype html><html lang="fa" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>{domain}</title><style>body{{font-family:system-ui,Tahoma,sans-serif;background:#f4f6fb;color:#1b2a4a;display:grid;place-items:center;min-height:100vh;margin:0}}
@@ -788,7 +824,7 @@ def op_acct_create(args, actor):
              'domains': [{'name': d, 'type': 'php', 'docroot': 'public_html'}]}
         if plan:
             a['plan'] = plan
-        write_cfg('/etc/nginx/sites-available/site-' + u, NGINX_TMPL.format(slug=u, user=u, names=nginx_names(a)))
+        write_cfg('/etc/nginx/sites-available/site-' + u, NGINX_TMPL.format(slug=u, user=u, names=nginx_names(a), traffic=traffic_include()))
         os.symlink('/etc/nginx/sites-available/site-' + u, '/etc/nginx/sites-enabled/site-' + u); done.append('nginx')
         reload_fpm(ver)
         reload_web()
@@ -1547,6 +1583,10 @@ def op_audit_tail(args, actor):
     with open(AUDIT, 'rb') as f:
         f.seek(0, 2); f.seek(max(0, f.tell() - 64 * 1024))
         lines = f.read().decode('utf-8', 'replace').splitlines()[-80:]
+    if len(lines) < 80 and os.path.isfile(AUDIT + '.1'):   # v1.6: just after a log rotation, the end of the previous file too
+        with open(AUDIT + '.1', 'rb') as f:
+            f.seek(0, 2); f.seek(max(0, f.tell() - 64 * 1024))
+            lines = (f.read().decode('utf-8', 'replace').splitlines() + lines)[-80:]
     out = []
     for l in lines:
         try:
@@ -1630,8 +1670,11 @@ def unit_installed(u):
                ('/etc/systemd/system', '/run/systemd/system', '/lib/systemd/system', '/usr/lib/systemd/system'))
 
 
-def tracked_units():
+def tracked_units(hosting=True):
+    """Installed core units, plus (hosting on) the units of hosting accounts: Node apps and registry units."""
     units = [u for u in CORE_UNITS if unit_installed(u)]
+    if not hosting:   # v1.6: with hosting off no customer unit is listed, restarted or measured
+        return units
     p = run(['systemctl', 'list-units', '--type=service', '--all', '--no-legend', '--plain', 'onwebs-node@*', 'ow-app-*'], check=False)
     units += [l.split()[0].removesuffix('.service') for l in p.stdout.decode().splitlines() if l.strip()]
     for a in reg()['accounts'].values():
@@ -1716,14 +1759,18 @@ def collect():
     disk_total = sv.f_blocks * sv.f_frsize
     disk_used = (sv.f_blocks - sv.f_bfree) * sv.f_frsize
     # network
-    rx = tx = 0
-    for l in open('/proc/net/dev').readlines()[2:]:
-        name, data = l.split(':', 1)
-        if name.strip() == 'lo':
-            continue
-        d = data.split()
-        rx += int(d[0]); tx += int(d[8])
-    cur['net'] = [rx, tx]
+    if net_public_only():   # v1.6 server: the same public interfaces as the traffic totals (bridges and veth count container traffic twice)
+        nc = net_counters()
+        cur['net'] = [sum(v[0] for v in nc.values()), sum(v[1] for v in nc.values())]
+    else:                   # as in v1.5: every interface but lo
+        rx = tx = 0
+        for l in open('/proc/net/dev').readlines()[2:]:
+            name, data = l.split(':', 1)
+            if name.strip() == 'lo':
+                continue
+            d = data.split()
+            rx += int(d[0]); tx += int(d[8])
+        cur['net'] = [rx, tx]
     # disk io (whole disks only)
     rd = wr = 0
     for l in open('/proc/diskstats'):
@@ -1736,15 +1783,24 @@ def collect():
     c.execute('INSERT OR REPLACE INTO sys VALUES(?,0,?,?,?,?,?,?,?,?,?,?,?)',
               (ts, cpu if ok else None, round(os.getloadavg()[0], 2), mem['MemTotal'] - mem['MemAvailable'], mem['MemTotal'],
                mem['SwapTotal'] - mem['SwapFree'], disk_used, disk_total, rate('net', 0), rate('net', 1), rate('io', 0), rate('io', 1)))
-    # services (cgroups)
+    # services (cgroups); v1.6: + the units in server.json (a timer: the service it starts) and Incus containers as ct:<name>
+    sc, _ = server_conf_safe()
+    names = tracked_units(hosting_flag() is not False)
+    if sc:
+        names += [n for n in srv_metric_units(sc) if n not in names]
+    usage = unit_cgroups(names)
+    if sc and sc['containers'] and sc['containers']['incus']:
+        usage.update({'ct:' + n: v for n, v in ct_cgroups().items()})
     cur['units'] = {}
-    for un, r in unit_cgroups(tracked_units()).items():
+    for un, r in usage.items():
         cur['units'][un] = r[0]
         p0 = prev.get('units', {}).get(un)
         ucpu = round(max(0, (r[0] - p0) / 1e6 / dt * 100), 2) if ok and p0 is not None else None
         c.execute('INSERT OR REPLACE INTO unit VALUES(?,0,?,?,?)', (ts, un, ucpu, r[1]))
-    # accounts (by uid)
-    accts = reg()['accounts']
+    if sc and sc['disks']:   # bytes and inodes of each configured mount point (statvfs only), for the forecasts
+        disk_sample(c, ts, sc['disks'])
+    # accounts (by uid); none on a server with hosting switched off (a broken panel.json does not stop the recording)
+    accts = reg()['accounts'] if hosting_flag() is not False else {}
     uids = {}
     for u in accts:
         try:
@@ -1789,14 +1845,23 @@ def collect():
 
 # ---------- whole-server network traffic (public interfaces, byte counters, survives reboots) ----------
 NET_SKIP = re.compile(r'^(lo|docker\d*|veth.*|br-.*|virbr.*|tun.*|tap.*|wg.*|dummy.*|cni.*|flannel.*|kube.*|lxc.*|vnet.*)$')
+NET_SKIP_BRIDGES = re.compile(r'^(incusbr.*|lxdbr.*)$')   # v1.6, see net_public_only()
+
+
+def net_public_only():
+    """v1.6: on a server with server.json or with hosting off (a server that runs apps in Incus/LXD containers), the
+    container bridges are left out of the traffic totals too, and the minute rate counts the same interfaces. Without
+    either, everything is counted as in v1.5."""
+    return os.path.exists(SERVER_CONF) or hosting_flag() is False
 
 
 def net_counters():
     out = {}
+    bridges = net_public_only()
     for l in open('/proc/net/dev').readlines()[2:]:
         name, data = l.split(':', 1)
         name = name.strip()
-        if NET_SKIP.match(name):
+        if NET_SKIP.match(name) or (bridges and NET_SKIP_BRIDGES.match(name)):
             continue
         d = data.split()
         out[name] = [int(d[0]), int(d[8])]
@@ -1871,8 +1936,9 @@ def browser_of(ua):
 
 def parse_traffic(c):
     if not os.path.exists(TRAFFIC_LOG):
+        traffic_ok(c)
         return
-    hm = host_map()
+    hm = traffic_hosts()   # v1.6 part C: registry domains + the sites of server.json (registry wins on a clash)
     subs = sub_hosts()
     pos = st_get(c, 'tr_pos', {})
     st = os.stat(TRAFFIC_LOG)
@@ -1889,56 +1955,10 @@ def parse_traffic(c):
         if not pos:
             off = max(0, st.st_size - 20 * 1024 * 1024)
         chunks.append((TRAFFIC_LOG, off))
-    minute = {}
-    days = {}
-    vis = set()
-    tops = {}
+    acc = traffic_acc()
+    minute, days, vis, tops = acc['minute'], acc['days'], acc['vis'], acc['tops']
     def ingest(text, only=None):
-        for line in text.splitlines():
-            p = line.split('\t')
-            if len(p) < 9:
-                continue
-            try:
-                t = float(p[0]); status = int(p[2]); nbytes = int(p[3])
-            except ValueError:
-                continue
-            host = p[1].lower().split(':')[0]
-            hit = hm.get(host)
-            if not hit:
-                continue
-            dom = hit[1]
-            method, uri, ip, ua, ref = p[4], p[5], p[6], p[7], p[8]
-            m_ts = int(t // 60 * 60)
-            path_ = uri.split('?', 1)[0]
-            dkey = time.strftime('%Y-%m-%d', time.localtime(t))
-            bot = (ua in ('', '-')) or bool(BOT_RX.search(ua))
-            pv = (not bot and method == 'GET' and 200 <= status < 400 and not ASSET_RX.search(path_) and not NOPV_RX.search(path_))
-            keys = [dom]
-            if dom in subs:
-                sg = path_.split('/', 2)[1] if path_.startswith('/') and len(path_) > 1 else ''
-                if sg in subs[dom]:
-                    keys.append(dom + '/' + sg)
-            for key in keys:
-                row = minute.setdefault((m_ts, key), [0, 0, 0, 0, 0, 0])
-                row[0] += 1; row[1] += nbytes; row[2] += pv; row[3] += bot; row[4] += 400 <= status < 500; row[5] += status >= 500
-                dr = days.setdefault((dkey, key), [0, 0, 0, 0, 0, 0, 0])
-                dr[0] += 1; dr[1] += nbytes; dr[2] += pv; dr[3] += bot; dr[4] += 400 <= status < 500; dr[5] += status >= 500
-                if pv:
-                    mob = bool(re.search(r'Mobile|Android|iPhone|iPad', ua))
-                    dr[6] += mob
-                    vis.add((dkey, key, hashlib.sha1(('%s|%s' % (ip, ua)).encode()).hexdigest()[:16]))
-                    k = (dkey, key, 'p', path_[:150] or '/')
-                    tops[k] = tops.get(k, 0) + 1
-                    if ref not in ('', '-'):
-                        rh = re.sub(r'^www\.', '', (urllib_host(ref) or ''))
-                        if rh and rh != dom and hm.get(rh, (None, None))[1] != dom:
-                            k = (dkey, key, 'r', rh[:100])
-                            tops[k] = tops.get(k, 0) + 1
-                    k = (dkey, key, 'b', browser_of(ua))
-                    tops[k] = tops.get(k, 0) + 1
-                elif status == 404 and not bot:
-                    k = (dkey, key, 'e', path_[:150])
-                    tops[k] = tops.get(k, 0) + 1
+        traffic_ingest(text, hm, subs, acc, only)
 
     end_off = 0
     seen = set(st_get(c, 'subs_seen', []))
@@ -1990,6 +2010,76 @@ def parse_traffic(c):
     for (dk, dom, kind, k), n in tops.items():
         c.execute('INSERT INTO top VALUES(?,?,?,?,?) ON CONFLICT(day,host,kind,k) DO UPDATE SET n=n+excluded.n', (dk, dom, kind, k, n))
     st_set(c, 'tr_pos', {'ino': st.st_ino, 'off': end_off if chunks[-1][0] == TRAFFIC_LOG else 0})
+    traffic_ok(c)
+
+
+def traffic_ok(c):
+    """v1.6 part C: a read that went well clears the error of an earlier one (collect() sets traffic_err when it fails), so
+    the pages warn about the last read only, not about any read since the install."""
+    if st_get(c, 'traffic_err') is not None:
+        st_set(c, 'traffic_err', None)
+
+
+def traffic_acc():
+    """Accumulators for traffic_ingest(): per minute, per day, visitor hashes, top lists."""
+    return {'minute': {}, 'days': {}, 'vis': set(), 'tops': {}}
+
+
+def traffic_ingest(text, hm, subs, acc, only=None):
+    """Count traffic-log lines into acc. Both log formats have the same nine tab-separated columns: ow_traffic
+    ($request_uri, full referer) and v1.6 ow_traffic_noq ($request_uri cut at the first "?", and the referer cut at the
+    first "?" or "#", for servers where no query string may ever be logged). hm: {host: (account or '', site key)}; subs: {domain: {sub-folder services}};
+    only: count just these keys (the back-fill of newly found sub-services; everything else was counted before)."""
+    minute, days, vis, tops = acc['minute'], acc['days'], acc['vis'], acc['tops']
+    for line in text.splitlines():
+        p = line.split('\t')
+        if len(p) < 9:
+            continue
+        try:
+            t = float(p[0]); status = int(p[2]); nbytes = int(p[3])
+        except ValueError:
+            continue
+        host = p[1].lower().split(':')[0]
+        hit = hm.get(host)
+        if not hit:
+            continue
+        dom = hit[1]
+        method, uri, ip, ua, ref = p[4], p[5], p[6], p[7], p[8]
+        m_ts = int(t // 60 * 60)
+        path_ = uri.split('?', 1)[0]
+        dkey = time.strftime('%Y-%m-%d', time.localtime(t))
+        bot = (ua in ('', '-')) or bool(BOT_RX.search(ua))
+        pv = (not bot and method == 'GET' and 200 <= status < 400 and not ASSET_RX.search(path_) and not NOPV_RX.search(path_))
+        if pv and hit[0] == '' and status in (301, 302, 303, 307, 308):   # v1.6 part C, server.json sites only: site.wire also wires
+            pv = False                                                       # the port-80 blocks; a redirect is not a page seen
+        keys = [dom]
+        if dom in subs:
+            sg = path_.split('/', 2)[1] if path_.startswith('/') and len(path_) > 1 else ''
+            if sg in subs[dom]:
+                keys.append(dom + '/' + sg)
+        if only is not None:   # back-fill: the domain itself was counted when these lines were first read
+            keys = [k_ for k_ in keys if k_ in only]
+        for key in keys:
+            row = minute.setdefault((m_ts, key), [0, 0, 0, 0, 0, 0])
+            row[0] += 1; row[1] += nbytes; row[2] += pv; row[3] += bot; row[4] += 400 <= status < 500; row[5] += status >= 500
+            dr = days.setdefault((dkey, key), [0, 0, 0, 0, 0, 0, 0])
+            dr[0] += 1; dr[1] += nbytes; dr[2] += pv; dr[3] += bot; dr[4] += 400 <= status < 500; dr[5] += status >= 500
+            if pv:
+                mob = bool(re.search(r'Mobile|Android|iPhone|iPad', ua))
+                dr[6] += mob
+                vis.add((dkey, key, hashlib.sha1(('%s|%s' % (ip, ua)).encode()).hexdigest()[:16]))
+                k = (dkey, key, 'p', path_[:150] or '/')
+                tops[k] = tops.get(k, 0) + 1
+                if ref not in ('', '-'):
+                    rh = re.sub(r'^www\.', '', (urllib_host(ref) or ''))
+                    if rh and rh != dom and hm.get(rh, (None, None))[1] != dom:
+                        k = (dkey, key, 'r', rh[:100])
+                        tops[k] = tops.get(k, 0) + 1
+                k = (dkey, key, 'b', browser_of(ua))
+                tops[k] = tops.get(k, 0) + 1
+            elif status == 404 and not bot:
+                k = (dkey, key, 'e', path_[:150])
+                tops[k] = tops.get(k, 0) + 1
 
 
 def urllib_host(u):
@@ -2003,8 +2093,12 @@ def rollup(c, ts):
     hour_now = ts // 3600 * 3600
     start = max(last, hour_now - 72 * 3600) if last else hour_now - 72 * 3600
     h = start
+    disks = has_table(c, 'disk')   # v1.6: only when server.json lists disks
     while h < hour_now:
         e = h + 3600
+        if disks:
+            c.execute('''INSERT OR REPLACE INTO disk SELECT ?,1,path,MAX(used),MAX(total),MAX(fused),MAX(ftotal) FROM disk
+                         WHERE r=0 AND ts>=? AND ts<? GROUP BY path''', (h, h, e))
         c.execute('''INSERT OR REPLACE INTO sys SELECT ?,1,AVG(cpu),AVG(load),AVG(mem),MAX(mem_total),AVG(swap),MAX(disk),MAX(disk_total),
                      AVG(rx),AVG(tx),AVG(rd),AVG(wr) FROM sys WHERE r=0 AND ts>=? AND ts<? HAVING COUNT(*)>0''', (h, h, e))
         c.execute('INSERT OR REPLACE INTO unit SELECT ?,1,name,AVG(cpu),AVG(mem) FROM unit WHERE r=0 AND ts>=? AND ts<? GROUP BY name', (h, h, e))
@@ -2014,14 +2108,17 @@ def rollup(c, ts):
         h = e
     st_set(c, 'rolled', hour_now)
     if ts % 3600 < 60:   # hourly housekeeping
-        trash_autopurge()
+        if hosting_flag() is not False:   # v1.6: never on a server with hosting off
+            trash_autopurge()
         c.execute('DELETE FROM sys WHERE r=0 AND ts<?', (ts - 3 * 86400,))
         c.execute('DELETE FROM unit WHERE r=0 AND ts<?', (ts - 3 * 86400,))
         c.execute('DELETE FROM acct WHERE r=0 AND ts<?', (ts - 3 * 86400,))
         c.execute('DELETE FROM web WHERE r=0 AND ts<?', (ts - 3 * 86400,))
         c.execute('DELETE FROM net WHERE r=0 AND ts<?', (ts - 3 * 86400,))
-        for t in ('sys', 'unit', 'acct', 'web'):
+        for t in ('sys', 'unit', 'acct', 'web') + (('disk',) if disks else ()):
             c.execute('DELETE FROM %s WHERE r=1 AND ts<?' % t, (ts - 800 * 86400,))
+        if disks:
+            c.execute('DELETE FROM disk WHERE r=0 AND ts<?', (ts - 3 * 86400,))
         yday = time.strftime('%Y-%m-%d', time.localtime(ts - 2 * 86400))
         c.execute('DELETE FROM vis WHERE day<?', (yday,))
         # keep the 40 biggest entries per day/site/kind once a day is over
@@ -2060,8 +2157,8 @@ def linfit(pts):
     return sum((p[0] - mx) * (p[1] - my) for p in pts) / den
 
 
-def disk_forecast(rows, total):
-    """rows: [(ts, used)] newest last. Days until full at the recent growth rate."""
+def disk_forecast(rows, total, min_slope=1024 * 1024):
+    """rows: [(ts, used)] newest last. Days until full at the recent growth rate (bytes; v1.6 also inodes, with a smaller min_slope)."""
     rows = [(t, v) for t, v in rows if v is not None]
     if len(rows) < 3 or not total:
         return None
@@ -2075,7 +2172,7 @@ def disk_forecast(rows, total):
         slope = linfit([(t / 86400, v) for t, v in rows])   # bytes/day
     used = rows[-1][1]
     out = {'used': used, 'total': total, 'per_day': slope, 'span_h': round(span_h, 1), 'confidence': 'high' if span_h >= 24 * 7 else ('mid' if span_h >= 48 else 'low')}
-    if slope and slope > 1024 * 1024:   # growing more than 1 MB/day
+    if slope and slope > min_slope:   # growing more than 1 MB/day (bytes)
         out['days_left'] = max(0, int((total - used) / slope))
     return out
 
@@ -2137,8 +2234,14 @@ def op_metrics_sys(args, actor):
                                                                                   time.strftime('%Y-%m-%d', time.localtime(time.time() - 6 * 86400)))).fetchone()
         fc['traffic'] = {'this_week_pv': tw[0], 'this_week_bytes': tw[1], 'last_week_pv': lw[0], 'last_week_bytes': lw[1]}
         fc['history_h'] = round(hist_h, 1)
-        return {'range': r, 'bucket': bucket, 'cpus': cpus, 'sys': s_, 'cpu_max': cpu_max, 'units': units, 'accts': accts, 'sites': sites,
-                'web': web, 'forecast': fc, 'traffic_err': st_get(c, 'traffic_err')}
+        out = {'range': r, 'bucket': bucket, 'cpus': cpus, 'sys': s_, 'cpu_max': cpu_max, 'units': units, 'accts': accts, 'sites': sites,
+               'web': web, 'forecast': fc, 'traffic_err': st_get(c, 'traffic_err')}
+        sc, _ = server_conf_safe()
+        if sc:   # v1.6: names of configured units, and bytes + inodes forecasts of the configured disks
+            out['labels'] = srv_labels(sc)
+            if sc['disks']:
+                fc['disks'] = disk_forecasts(c, sc['disks'])
+        return out
     finally:
         c.close()
 
@@ -2446,7 +2549,7 @@ server {{
     listen [::]:80;
     server_name {names};
     access_log /var/log/nginx/{slug}.access.log;
-    include snippets/onwebs-traffic.conf;
+    {traffic}
     error_log  /var/log/nginx/{slug}.error.log warn;
     client_max_body_size 128m;
     limit_conn onwebs_conn 80;
@@ -2646,7 +2749,7 @@ def op_app_create(args, actor):
     apply_limits(u, a)
     write_app_unit(u, x)
     nf = 'app-%s' % slug[7:]
-    write_cfg('/etc/nginx/sites-available/' + nf, APP_NGINX.format(slug=nf, domain=d, user=u, port=port, names='%s www.%s' % (d, d)))
+    write_cfg('/etc/nginx/sites-available/' + nf, APP_NGINX.format(slug=nf, domain=d, user=u, port=port, names='%s www.%s' % (d, d), traffic=traffic_include()))
     os.symlink('/etc/nginx/sites-available/' + nf, '/etc/nginx/sites-enabled/' + nf)
     try:
         reload_web(apache=False)
@@ -2660,7 +2763,7 @@ def op_app_create(args, actor):
     r['accounts'][u]['nginx'].append(nf)
     r['accounts'][u].setdefault('mail_domains', []).append(d)
     save_reg(r)
-    return x
+    return dict(x, state=unit_state(slug))   # the app is created either way; the page says when it did not start
 
 
 def op_app_action(args, actor):
@@ -3438,6 +3541,1711 @@ def op_url_list(args, actor):
     return out
 
 
+# =====================================================================================================
+# v1.6 — server page: services, timers, containers and disks listed in /etc/onwebs-panel/server.json, and remote servers
+# (another server's root helper reached through its onwebs-agent over HTTPS with a signed request). No file = no change.
+# =====================================================================================================
+import calendar
+import hmac
+
+SERVER_CONF = ETC + '/server.json'
+RE_SRV_NAME = re.compile(r'^[a-z0-9][a-z0-9-]{0,31}$')
+RE_SRV_UNIT = re.compile(r'^[A-Za-z0-9][A-Za-z0-9@._-]{0,99}\.(service|timer)$')
+RE_CT = re.compile(r'^[A-Za-z][A-Za-z0-9-]{0,62}$')
+RE_ABS = re.compile(r'^/([A-Za-z0-9._-]{1,64}(/[A-Za-z0-9._-]{1,64}){0,15})?$')
+RE_HTTPS = re.compile(r'^https://([A-Za-z0-9.-]{1,253})(?::([0-9]{1,5}))?/?$')
+RE_SRV_DO = re.compile(r'^(restart|start|stop)$')
+RE_OPNAME = re.compile(r'^[a-z0-9]{1,16}\.[a-z_]{1,16}$')   # digits too: f2b.status
+SRV_KEYS = {'name', 'label', 'services', 'containers', 'disks', 'remotes', 'sites'}
+SVC_KEYS = {'unit', 'label', 'group', 'restart', 'stop', 'logs'}
+CTS_KEYS = {'incus', 'actions', 'allow'}
+REM_KEYS = {'name', 'label', 'url', 'secret_file', 'ca_file'}
+CT_ACTIONS = ('restart', 'start', 'stop')
+# what a panel may ask a remote server for (the remote's agent has the same list, and its own server.json decides the actions)
+REMOTE_OPS = {'sys.health', 'metrics.sys', 'metrics.net', 'metrics.spark', 'metrics.rows', 'f2b.status',
+              'srv.list', 'srv.logs', 'srv.action', 'ct.action',
+              'srv.overview', 'site.list', 'site.visits'}   # v1.6 part C: read-only (all-servers overview, visits of existing sites)
+REMOTE_CONNECT = 5       # seconds to open the TCP connection to a remote agent
+REMOTE_DEADLINE = 20     # seconds for a whole remote call (connect, TLS, request, answer), whatever the remote does
+REMOTE_ACTION_DEADLINE = 60   # srv.action / ct.action: nginx -t + reload, or incus list + ACTION_WAIT, on the other server
+REMOTE_MAX = 16 * 1024 * 1024        # answer cap for the metrics ops (a year of hourly rows)
+REMOTE_MAX_SMALL = 2 * 1024 * 1024   # answer cap for every other op
+LOG_MAX = 256 * 1024
+# srv.logs: values that look like secrets are masked (API keys in query strings of access logs, Authorization headers)
+LOG_SECRET_RES = (
+    re.compile(r'(?i)([?&;](?:k|key|apikey|api_key|api-key|token|access_token|refresh_token|id_token|auth|password|passwd|pass|pwd|secret|sig|signature)=)[^&\s"\']+'),
+    re.compile(r'(?i)(\b(?:authorization|proxy-authorization|x-api-key|x-auth-token)["\']?\s*[:=]\s*["\']?)(?:(?:bearer|basic|token)\s+)?[^\s"\',;]+'),
+    re.compile(r'(?i)(\bbearer\s+)[A-Za-z0-9._~+/=-]{8,}'),
+    re.compile(r'(?i)(\b(?:password|passwd|secret|api_key|apikey|token)["\']?\s*[:=]\s*["\']?)[^\s"\',;&]{4,}'),
+)
+ACTION_WAIT = 8          # seconds an action may block; slower restarts go on in systemd/incus and the page says "in progress"
+SHOW_PROPS = ('Id', 'Description', 'LoadState', 'ActiveState', 'SubState', 'Result', 'UnitFileState', 'ActiveEnterTimestamp',
+              'StateChangeTimestamp', 'NRestarts', 'MemoryCurrent', 'CPUUsageNSec', 'NextElapseUSecRealtime', 'LastTriggerUSec', 'Triggers')
+INCUS_BINS = ('/usr/bin/incus', '/usr/local/bin/incus', '/opt/incus/bin/incus', '/snap/bin/incus')
+TOOL_ENV = {'PATH': '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin', 'HOME': '/root', 'LANG': 'C.UTF-8'}
+
+
+def _cfg_bad(msg):
+    raise Bad('server.json: ' + msg)
+
+
+def _cfg_label(v, where, default):
+    if v is None:
+        return default
+    if not isinstance(v, str) or not RE_LABEL.match(v):
+        _cfg_bad(where + ': label must be 1-60 characters without <>"\'`\\')
+    return v
+
+
+def _cfg_bool(x, k, where):
+    v = x.get(k, False)
+    if not isinstance(v, bool):
+        _cfg_bad('%s: "%s" must be true or false' % (where, k))
+    return v
+
+
+def _cfg_path(v, where):
+    if not isinstance(v, str) or not RE_ABS.match(v) or os.path.normpath(v) != v:
+        _cfg_bad(where + ': needs an absolute, normalised path')
+    return v
+
+
+def load_server_conf():
+    """/etc/onwebs-panel/server.json, strictly validated. None when the file does not exist (no server page: behaviour as
+    before v1.6). Any mistake makes the whole file invalid (Bad 'server.json: …'); nothing is guessed or skipped."""
+    try:
+        st = os.lstat(SERVER_CONF)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        _cfg_bad('must be a regular file owned by root and writable only by root (0644)')
+    try:
+        with open(SERVER_CONF, encoding='utf-8') as f:
+            raw = f.read(512 * 1024 + 1)
+        if len(raw) > 512 * 1024:
+            _cfg_bad('file too large')
+        c = json.loads(raw)
+    except (ValueError, UnicodeDecodeError) as e:
+        _cfg_bad('not valid JSON (%s)' % str(e)[:100])
+    if not isinstance(c, dict):
+        _cfg_bad('must be a JSON object')
+    extra = set(c) - SRV_KEYS
+    if extra:
+        _cfg_bad('unknown key(s): ' + ', '.join(sorted(extra))[:100])
+    name = c.get('name')
+    if not isinstance(name, str) or not RE_SRV_NAME.match(name):
+        _cfg_bad('"name" must be lower-case letters, digits and - (max 32)')
+    out = {'name': name, 'label': _cfg_label(c.get('label'), 'server', name), 'services': [], 'containers': None, 'disks': [], 'remotes': []}
+    svcs = c.get('services', [])
+    if not isinstance(svcs, list) or len(svcs) > 200:
+        _cfg_bad('"services" must be a list (max 200)')
+    seen = set()
+    for n, x in enumerate(svcs):
+        where = 'services[%d]' % n
+        if not isinstance(x, dict) or set(x) - SVC_KEYS:
+            _cfg_bad(where + ': only ' + ', '.join(sorted(SVC_KEYS)) + ' are allowed')
+        u = x.get('unit')
+        if not isinstance(u, str) or not RE_SRV_UNIT.match(u):
+            _cfg_bad(where + ': "unit" must be a unit name ending in .service or .timer')
+        if u in seen:
+            _cfg_bad(where + ': %s is listed twice' % u)
+        seen.add(u)
+        out['services'].append({'unit': u, 'label': _cfg_label(x.get('label'), u, u), 'group': _cfg_label(x.get('group'), u, 'سرویس‌ها'),
+                                'restart': _cfg_bool(x, 'restart', u), 'stop': _cfg_bool(x, 'stop', u), 'logs': _cfg_bool(x, 'logs', u),
+                                'type': u.rsplit('.', 1)[1]})
+    ct = c.get('containers')
+    if ct is not None:
+        if not isinstance(ct, dict) or set(ct) - CTS_KEYS:
+            _cfg_bad('"containers" may only have incus, actions, allow')
+        acts = ct.get('actions', [])
+        if not isinstance(acts, list) or any(a not in CT_ACTIONS for a in acts) or len(set(acts)) != len(acts):
+            _cfg_bad('containers.actions: a list of restart, start, stop')
+        allow = ct.get('allow', [])
+        if not isinstance(allow, list) or len(allow) > 200 or any(not isinstance(a, str) or not (a == '*' or RE_CT.match(a)) for a in allow):
+            _cfg_bad('containers.allow: a list of container names, or ["*"] for all')
+        out['containers'] = {'incus': _cfg_bool(ct, 'incus', 'containers'), 'actions': acts, 'allow': allow}
+    disks = c.get('disks', [])
+    if not isinstance(disks, list) or len(disks) > 16:
+        _cfg_bad('"disks" must be a list of mount points (max 16)')
+    for n, d in enumerate(disks):
+        d = _cfg_path(d, 'disks[%d]' % n)
+        if d in out['disks']:
+            _cfg_bad('disks: %s is listed twice' % d)
+        out['disks'].append(d)   # whether it is mounted is checked at every use (statvfs only, never a walk of the tree)
+    rems = c.get('remotes', [])
+    if not isinstance(rems, list) or len(rems) > 8:
+        _cfg_bad('"remotes" must be a list (max 8)')
+    names = {name}
+    for n, r in enumerate(rems):
+        where = 'remotes[%d]' % n
+        if not isinstance(r, dict) or set(r) - REM_KEYS:
+            _cfg_bad(where + ': only ' + ', '.join(sorted(REM_KEYS)) + ' are allowed')
+        rn = r.get('name')
+        if not isinstance(rn, str) or not RE_SRV_NAME.match(rn) or rn in names:
+            _cfg_bad(where + ': "name" must be unique, lower-case letters, digits and -')
+        names.add(rn)
+        m = RE_HTTPS.match(r.get('url') or '') if isinstance(r.get('url'), str) else None
+        port = int(m.group(2) or 443) if m else 0
+        if not m or not 0 < port < 65536:
+            _cfg_bad(rn + ': "url" must be https://host[:port] (no path)')
+        sf = _cfg_path(r.get('secret_file'), rn + '.secret_file')
+        try:
+            ss = os.lstat(sf)
+        except FileNotFoundError:
+            _cfg_bad(rn + ': secret file %s not found' % sf)
+        if not stat.S_ISREG(ss.st_mode) or ss.st_uid != 0 or ss.st_mode & 0o077:
+            _cfg_bad(rn + ': secret file must be a regular file owned by root with mode 0600')
+        ca = r.get('ca_file')
+        if ca is not None:   # the trust anchor of that connection: root's, like the secret (it may be readable by all)
+            ca = _cfg_path(ca, rn + '.ca_file')
+            try:
+                cs = os.lstat(ca)
+            except FileNotFoundError:
+                _cfg_bad(rn + ': ca_file %s not found' % ca)
+            if not stat.S_ISREG(cs.st_mode) or cs.st_uid != 0 or cs.st_mode & 0o022:
+                _cfg_bad(rn + ': ca_file must be a regular file owned by root and writable only by root')
+        out['remotes'].append({'name': rn, 'label': _cfg_label(r.get('label'), rn, rn), 'host': m.group(1).lower(), 'port': port,
+                               'url': 'https://%s:%d' % (m.group(1).lower(), port), 'secret_file': sf, 'ca_file': ca})
+    out['has_sites'] = 'sites' in c   # v1.6 part C: visit statistics of existing sites (not hosting accounts)
+    out['sites'] = _cfg_sites(c.get('sites', []))
+    return out
+
+
+def server_conf_safe():
+    """(config, None) | (None, None) when there is no server.json | (None, error text) when it is invalid."""
+    try:
+        return load_server_conf(), None
+    except Bad as e:
+        return None, str(e)
+
+
+def need_conf():
+    sc = load_server_conf()
+    if sc is None:
+        raise Bad('no server configuration')
+    return sc
+
+
+def cfg_unit(sc, u):
+    for x in sc['services']:
+        if x['unit'] == u:
+            return x
+    raise Bad('unit not configured')
+
+
+def unit_base(u):
+    return u.rsplit('.', 1)[0] if u.endswith(('.service', '.timer')) else u
+
+
+def sd_ts(v):
+    """systemd timestamp ("@1734212470" with --timestamp=unix, or "Mon 2026-12-14 21:41:10 UTC") -> epoch, or None."""
+    v = (v or '').strip()
+    if v.startswith('@'):
+        try:
+            return int(float(v[1:])) or None
+        except ValueError:
+            return None
+    p = v.split()
+    if len(p) < 3:
+        return None
+    try:
+        t = time.strptime(p[1] + ' ' + p[2], '%Y-%m-%d %H:%M:%S')
+    except ValueError:
+        return None
+    return calendar.timegm(t) if len(p) > 3 and p[3] in ('UTC', 'GMT') else int(time.mktime(t))
+
+
+def sd_int(v):
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        return None
+    return None if n < 0 or n >= 2 ** 63 else n
+
+
+def sd_show(units, props=SHOW_PROPS):
+    """{unit: {property: value}} for many units in ONE `systemctl show` call. Only the properties asked for are read
+    (never Environment or EnvironmentFile)."""
+    units = list(dict.fromkeys(units))
+    if not units:
+        return {}
+    cmd = ['systemctl', 'show', '--timestamp=unix', '-p', ','.join(props), '--'] + units
+    p = run(cmd, check=False, timeout=30)
+    if p.returncode != 0 and b'timestamp' in p.stderr:   # older systemd without --timestamp: parse its usual format
+        p = run([x for x in cmd if x != '--timestamp=unix'], check=False, timeout=30)
+    blocks = [b for b in p.stdout.decode('utf-8', 'replace').split('\n\n') if b.strip()]
+    out = {}
+    for n, blk in enumerate(blocks):
+        kv = {}
+        for l in blk.splitlines():
+            k, sep, v = l.partition('=')
+            if sep and k in props:
+                kv[k] = v[:300]
+        key = units[n] if len(blocks) == len(units) else kv.get('Id')
+        if key:
+            out[key] = kv
+    return out
+
+
+def timer_jobs(timers, shown=None):
+    """{timer: the unit it starts} (its Triggers=, else the service of the same name)."""
+    shown = shown if shown is not None else sd_show(timers, ('Id', 'Triggers'))
+    out = {}
+    for t in timers:
+        trg = [x for x in (shown.get(t, {}).get('Triggers') or '').split() if RE_SRV_UNIT.match(x)]
+        out[t] = trg[0] if trg else t[:-len('.timer')] + '.service'
+    return out
+
+
+def unit_health(x, p, job):
+    load, act = p.get('LoadState', ''), p.get('ActiveState') or 'unknown'
+    if load == 'not-found':
+        return 'not-found'
+    if x['type'] == 'timer' and act == 'active' and job is not None:
+        if job.get('ActiveState') == 'failed' or job.get('Result') not in (None, '', 'success'):
+            return 'failed'   # the timer waits, but its last run failed
+    return act
+
+
+def srv_status(sc):
+    """State of every configured unit; a timer also gets the state of the job it starts."""
+    svcs = sc['services']
+    timers = [x['unit'] for x in svcs if x['type'] == 'timer']
+    sh = sd_show([x['unit'] for x in svcs] + [t[:-len('.timer')] + '.service' for t in timers])
+    jobs = timer_jobs(timers, sh)
+    missing = [j for j in jobs.values() if j not in sh]
+    if missing:
+        sh.update(sd_show(missing))
+    out = []
+    for x in svcs:
+        p = sh.get(x['unit'], {})
+        job = sh.get(jobs[x['unit']], {}) if x['type'] == 'timer' else None
+        v = {k: x[k] for k in ('unit', 'label', 'group', 'restart', 'stop', 'logs', 'type')}
+        v.update({'desc': p.get('Description', '')[:200], 'load': p.get('LoadState', ''), 'active': p.get('ActiveState') or 'unknown',
+                  'sub': p.get('SubState', ''), 'result': p.get('Result', ''), 'file': p.get('UnitFileState', ''),
+                  'since': sd_ts(p.get('StateChangeTimestamp')), 'started': sd_ts(p.get('ActiveEnterTimestamp')),
+                  'restarts': sd_int(p.get('NRestarts')), 'mem': sd_int(p.get('MemoryCurrent')), 'cpu_ns': sd_int(p.get('CPUUsageNSec')),
+                  'state': unit_health(x, p, job), 'metric': unit_base(jobs[x['unit']] if job is not None else x['unit'])})
+        if job is not None:
+            v.update({'next': sd_ts(p.get('NextElapseUSecRealtime')), 'last': sd_ts(p.get('LastTriggerUSec')),
+                      'job': {'unit': jobs[x['unit']], 'active': job.get('ActiveState', ''), 'sub': job.get('SubState', ''),
+                              'result': job.get('Result', ''), 'since': sd_ts(job.get('StateChangeTimestamp')),
+                              'mem': sd_int(job.get('MemoryCurrent')), 'restarts': sd_int(job.get('NRestarts'))}})
+        out.append(v)
+    return out
+
+
+def srv_metric_units(sc):
+    """Base names whose cgroups the collector measures: each configured service, and for a timer the service it starts."""
+    timers = [x['unit'] for x in sc['services'] if x['type'] == 'timer']
+    jobs = timer_jobs(timers) if timers else {}
+    return list(dict.fromkeys(unit_base(jobs.get(x['unit'], x['unit'])) for x in sc['services']))
+
+
+def srv_labels(sc):
+    timers = [x['unit'] for x in sc['services'] if x['type'] == 'timer']
+    jobs = timer_jobs(timers) if timers else {}
+    return {unit_base(jobs.get(x['unit'], x['unit'])): x['label'] for x in sc['services']}
+
+
+# ----- containers (Incus) -----
+def incus_bin():
+    for b in INCUS_BINS:
+        if os.path.isfile(b) and os.access(b, os.X_OK):
+            return b
+    return None
+
+
+def ct_allowed(ct, name):
+    return '*' in ct['allow'] or name in ct['allow']
+
+
+def ct_list(sc):
+    ct = sc.get('containers')
+    out = {'enabled': bool(ct and ct['incus']), 'available': False, 'actions': list(ct['actions']) if ct else [], 'items': [], 'error': None}
+    if not out['enabled']:
+        return out
+    b = incus_bin()
+    if not b:
+        out['error'] = 'incus not installed'
+        return out
+    out['available'] = True
+    try:
+        p = run([b, 'list', '--format', 'json'], check=False, timeout=30, env=TOOL_ENV)
+    except subprocess.TimeoutExpired:
+        out['error'] = 'incus: timeout'
+        return out
+    try:
+        data = json.loads(p.stdout) if p.returncode == 0 else None
+    except ValueError:
+        data = None
+    if not isinstance(data, list):
+        msg = (p.stderr or b'').decode('utf-8', 'replace').strip().splitlines()
+        out['error'] = 'incus: ' + (msg[-1] if msg else 'no answer')[:200]
+        return out
+    for it in data:   # only these fields leave this function (an instance's config can hold secrets)
+        if not isinstance(it, dict) or not isinstance(it.get('name'), str) or not RE_CT.match(it['name']):
+            continue
+        st = it.get('state') if isinstance(it.get('state'), dict) else {}
+        ips = []
+        for ifn, nd in (st.get('network') or {}).items():
+            if ifn == 'lo' or not isinstance(nd, dict):
+                continue
+            for a in nd.get('addresses') or []:
+                if isinstance(a, dict) and a.get('family') == 'inet' and a.get('scope') == 'global':
+                    ips.append(str(a.get('address'))[:45])
+        num = lambda d, k: sd_int((st.get(d) or {}).get(k)) if isinstance(st.get(d), dict) else None
+        out['items'].append({'name': it['name'], 'status': str(it.get('status') or '')[:20], 'type': str(it.get('type') or '')[:20],
+                             'cpu_ns': num('cpu', 'usage'), 'mem': num('memory', 'usage'), 'ipv4': ips[:4],
+                             'allowed': ct_allowed(ct, it['name'])})
+    return out
+
+
+def ct_cgroups():
+    """{container: (cpu usec, memory bytes)} from the Incus/LXC payload cgroups (containers only, not VMs)."""
+    out = {}
+    for d in glob.glob('/sys/fs/cgroup/lxc.payload.*'):
+        name = d.rsplit('lxc.payload.', 1)[1]
+        if not RE_CT.match(name):
+            continue
+        try:
+            usec = int([l for l in open(d + '/cpu.stat') if l.startswith('usage_usec')][0].split()[1])
+            out[name] = (usec, int(open(d + '/memory.current').read()))
+        except (OSError, ValueError, IndexError):
+            pass
+    return out
+
+
+# ----- disks: statvfs only (bytes and inodes); a configured path is never walked -----
+def is_mount(path):
+    """True when path is a mount point (bind mounts included: /proc/self/mountinfo, not st_dev tricks)."""
+    try:
+        with open('/proc/self/mountinfo') as f:
+            return any(len(p) > 4 and p[4] == path for p in (l.split() for l in f))
+    except OSError:
+        return os.path.ismount(path)
+
+
+def disk_now(path):
+    if not is_mount(path):
+        return {'path': path, 'mounted': False}
+    v = os.statvfs(path)
+    return {'path': path, 'mounted': True, 'total': v.f_blocks * v.f_frsize, 'used': (v.f_blocks - v.f_bfree) * v.f_frsize,
+            'avail': v.f_bavail * v.f_frsize, 'files': v.f_files, 'fused': v.f_files - v.f_ffree, 'favail': v.f_favail}
+
+
+def disk_table(c):
+    c.execute('''CREATE TABLE IF NOT EXISTS disk(ts INTEGER, r INTEGER, path TEXT, used INTEGER, total INTEGER, fused INTEGER,
+                 ftotal INTEGER, PRIMARY KEY(r, path, ts))''')
+
+
+def has_table(c, name):
+    return c.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (name,)).fetchone() is not None
+
+
+def disk_sample(c, ts, paths):
+    disk_table(c)
+    for p in paths:
+        d = disk_now(p)
+        if d['mounted']:
+            c.execute('INSERT OR REPLACE INTO disk VALUES(?,0,?,?,?,?,?)', (ts, p, d['used'], d['total'], d['fused'], d['files']))
+
+
+def disk_history(c, path, col):
+    col = {'used': 'used', 'fused': 'fused'}[col]
+    rows = [(t, v) for t, v in c.execute('SELECT (ts/86400)*86400, MAX(%s) FROM disk WHERE r=1 AND path=? AND ts>=? GROUP BY ts/86400 ORDER BY 1' % col,
+                                         (path, int(time.time()) - 30 * 86400))]
+    if len(rows) < 4:   # under four days: hourly points (partial days would bend the trend)
+        rows = [(t, v) for t, v in c.execute('SELECT ts, %s FROM disk WHERE r=1 AND path=? ORDER BY ts' % col, (path,))] or \
+               [(t, v) for t, v in c.execute('SELECT ts, %s FROM disk WHERE r=0 AND path=? AND ts %% 600 = 0 ORDER BY ts' % col, (path,))]
+    return rows
+
+
+def disk_forecasts(c, paths):
+    has = has_table(c, 'disk')
+    out = []
+    for p in paths:
+        d = disk_now(p)
+        if d['mounted'] and has:
+            d['bytes_fc'] = disk_forecast(disk_history(c, p, 'used'), d['total'])
+            d['inodes_fc'] = disk_forecast(disk_history(c, p, 'fused'), d['files'], min_slope=100) if d['files'] else None
+        out.append(d)
+    return out
+
+
+def metrics_last():
+    """{name: (cpu %, memory)} of the newest collector minute (services, configured units and ct:<container> rows)."""
+    try:
+        c = mdb()
+    except sqlite3.Error:
+        return {}
+    try:
+        return {n: (cp, m) for n, cp, m in c.execute('SELECT name, cpu, mem FROM unit WHERE r=0 AND ts=(SELECT MAX(ts) FROM unit WHERE r=0)')}
+    finally:
+        c.close()
+
+
+def srv_health(res, sc, err):
+    """sys.health additions when server.json exists: configured services (labels, state, may they be acted on) and disks."""
+    if err:   # svc.restart refuses every unit while the file is invalid: no ↻ button that can only fail
+        res['server_error'] = err
+        res['units'] = [dict(u, restart=False) for u in res['units']]
+        return res
+    res['server'] = {'name': sc['name'], 'label': sc['label']}
+    if sc['services']:
+        st = srv_status(sc)
+        mine = {unit_base(x['unit']) for x in st}
+        res['units'] = [{'unit': x['unit'], 'state': x['state'], 'label': x['label'], 'group': x['group'], 'cfg': True,
+                         'restart': x['restart'] or x['stop']} for x in st] + \
+                       [dict(u, restart=u['unit'] not in CORE_UNITS) for u in res['units'] if u['unit'] not in mine]
+    if sc['disks']:
+        res['disks'] = [disk_now(d) for d in sc['disks']]
+    return res
+
+
+# ----- ops -----
+def op_srv_servers(args, actor):
+    sc, err = server_conf_safe()
+    if sc is None:
+        return {'configured': err is not None, 'error': err, 'local': None, 'remotes': []}
+    return {'configured': True, 'error': None, 'local': {'name': sc['name'], 'label': sc['label']},
+            'remotes': [{'name': r['name'], 'label': r['label']} for r in sc['remotes']],
+            'sites': len(sc['sites']) if sc['has_sites'] else None}   # v1.6 part C: None = no "sites" key (no sites page)
+
+
+def op_srv_list(args, actor):
+    sc = need_conf()
+    last = metrics_last()
+    units = srv_status(sc)
+    for u in units:
+        u['cpu_pct'] = (last.get(u['metric']) or (None,))[0]
+    cts = ct_list(sc)
+    for x in cts['items']:
+        x['cpu_pct'] = (last.get('ct:' + x['name']) or (None,))[0]
+    c = mdb()
+    try:
+        disks = disk_forecasts(c, sc['disks'])
+    finally:
+        c.close()
+    return {'name': sc['name'], 'label': sc['label'], 'hostname': os.uname().nodename, 'cores': os.cpu_count(), 'time': int(time.time()),
+            'services': units, 'containers': cts, 'disks': disks}
+
+
+def op_srv_logs(args, actor):
+    sc = need_conf()
+    x = cfg_unit(sc, s(args, 'unit', RE_SRV_UNIT))
+    if not x['logs']:
+        raise Bad('logs not allowed for this unit')
+    n = i(args, 'lines', 20, 500) if 'lines' in args else 100
+    src = timer_jobs([x['unit']])[x['unit']] if x['type'] == 'timer' else x['unit']
+    p = run(['journalctl', '-u', src, '-n', str(n), '--no-pager', '-q', '-o', 'short-iso'], check=False, timeout=30)
+    txt = p.stdout[-LOG_MAX:].decode('utf-8', 'replace')
+    return {'unit': x['unit'], 'source': src, 'lines': [mask_secrets(l[:2000]) for l in txt.splitlines()][-n:]}
+
+
+def mask_secrets(line):
+    """A journal line with values that look like keys, tokens or passwords replaced by *** (an access log can carry ?k=<key>)."""
+    for rx in LOG_SECRET_RES:
+        line = rx.sub(lambda m: m.group(1) + '***', line)
+    return line
+
+
+def op_srv_action(args, actor):
+    sc = need_conf()
+    x = cfg_unit(sc, s(args, 'unit', RE_SRV_UNIT))
+    do = s(args, 'do', RE_SRV_DO)
+    if not (x['restart'] if do in ('restart', 'start') else x['stop']):
+        raise Bad('action not allowed for this unit')   # never enable/disable: only start, restart, stop as server.json allows
+    if args.get('confirm') != x['unit']:
+        raise Bad('confirmation does not match the name')
+    u = x['unit']
+    pending = False
+    if u == 'nginx.service' and do in ('restart', 'start'):
+        run(['nginx', '-t'], timeout=30)                       # a broken config never takes the sites down
+        run(['systemctl', 'reload' if do == 'restart' else 'start', u], timeout=25)
+    else:
+        try:
+            run(['systemctl', do, u], timeout=ACTION_WAIT)
+        except subprocess.TimeoutExpired:
+            pending = True                                     # the job goes on inside systemd
+    p = sd_show([u], ('Id', 'ActiveState', 'SubState', 'Result')).get(u, {})
+    return {'unit': u, 'do': do, 'state': p.get('ActiveState', ''), 'sub': p.get('SubState', ''), 'result': p.get('Result', ''), 'pending': pending}
+
+
+def op_ct_action(args, actor):
+    sc = need_conf()
+    ct = sc.get('containers')
+    if not ct or not ct['incus']:
+        raise Bad('containers are not enabled')
+    name = s(args, 'name', RE_CT)
+    do = s(args, 'do', RE_SRV_DO)
+    if do not in ct['actions']:
+        raise Bad('action not allowed for containers')
+    if not ct_allowed(ct, name):
+        raise Bad('container not allowed')
+    if args.get('confirm') != name:
+        raise Bad('confirmation does not match the name')
+    b = incus_bin()
+    if not b:
+        raise Bad('incus not installed')
+    have = run([b, 'list', '--format', 'csv', '--columns', 'n'], timeout=30, env=TOOL_ENV).stdout.decode('utf-8', 'replace').split()
+    if name not in have:
+        raise Bad('unknown container')
+    cmd = [b, do, name] + (['--timeout', '60'] if do in ('stop', 'restart') else [])
+    pr = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, env=TOOL_ENV)
+    try:
+        _, err = pr.communicate(timeout=ACTION_WAIT)
+    except subprocess.TimeoutExpired:
+        def finish(pr=pr):   # slow shutdowns finish in the background; the result still lands in the audit log
+            _, e2 = pr.communicate()
+            audit(actor, 'ct.action', {'name': name, 'do': do, 'finished': True}, pr.returncode == 0, e2.decode('utf-8', 'replace').strip()[-300:])
+        threading.Thread(target=finish, daemon=True).start()
+        return {'name': name, 'do': do, 'pending': True}
+    if pr.returncode != 0:
+        msg = err.decode('utf-8', 'replace').strip().splitlines()
+        raise Bad('command failed: incus: ' + (msg[-1] if msg else 'exit %d' % pr.returncode)[:300])
+    return {'name': name, 'do': do, 'pending': False}
+
+
+def read_secret(path):
+    """A shared secret: a root-owned 0600 regular file (symlinks refused), 32-512 printable characters."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Bad('remote: secret file missing')
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o077:
+            raise Bad('remote: secret file must be owned by root with mode 0600')
+        v = os.read(fd, 4096).decode('ascii', 'replace').strip()
+    finally:
+        os.close(fd)
+    if not re.fullmatch(r'[A-Za-z0-9+/=_-]{32,512}', v):
+        raise Bad('remote: secret file is empty or invalid')
+    return v.encode()
+
+
+def read_ca(path):
+    """A pinned CA (server.json ca_file): a root-owned regular file nobody else may write (symlinks refused), PEM text.
+    It is read here and handed to TLS as data, so the file cannot be swapped between the check and its use."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        raise Bad('remote: CA file missing or invalid')
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+            raise Bad('remote: CA file missing or invalid')
+        pem = os.read(fd, 1024 * 1024).decode('ascii', 'replace')
+    finally:
+        os.close(fd)
+    if '-----BEGIN CERTIFICATE-----' not in pem:
+        raise Bad('remote: CA file missing or invalid')
+    return pem
+
+
+def owp_sig(secret, ts, nonce, body):
+    """X-OWP-Sig = HMAC-SHA256(secret, "<ts>|<nonce>|<sha256 hex of the body>"), hex. The agent computes the same."""
+    return hmac.new(secret, ('%s|%s|%s' % (ts, nonce, hashlib.sha256(body).hexdigest())).encode(), hashlib.sha256).hexdigest()
+
+
+def remote_post(r, body, hdr, deadline, cap):
+    """POST /v1/call to a remote agent; (status, body). The whole call (connect, TLS, request, answer) ends at the deadline
+    whatever the other side does (a slow or dripping server cannot hold a panel worker), and at most cap bytes are read."""
+    import ssl
+    end = time.monotonic() + deadline
+
+    def left():
+        t = end - time.monotonic()
+        if t <= 0:
+            raise socket.timeout('remote deadline')
+        return t
+    if r['ca_file']:   # only that CA (system CAs otherwise); the host name is always checked
+        ctx = ssl.create_default_context(cadata=read_ca(r['ca_file']))
+    else:
+        ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    raw = socket.create_connection((r['host'], r['port']), timeout=min(REMOTE_CONNECT, left()))
+    try:
+        raw.settimeout(left())   # bounds the whole TLS handshake
+        tls = ctx.wrap_socket(raw, server_hostname=r['host'])
+    except BaseException:
+        raw.close()
+        raise
+    with tls:
+        head = ['POST /v1/call HTTP/1.1', 'Host: ' + r['host'] + ('' if r['port'] == 443 else ':%d' % r['port'])] + \
+               ['%s: %s' % kv for kv in hdr.items()] + ['Content-Length: %d' % len(body), 'Connection: close']
+        tls.settimeout(left())
+        tls.sendall(('\r\n'.join(head) + '\r\n\r\n').encode() + body)
+        buf, need, status = bytearray(), None, 0
+        while need is None or len(buf) < need:
+            tls.settimeout(left())
+            chunk = tls.recv(65536)
+            if not chunk:
+                break
+            buf += chunk
+            if need is None and b'\r\n\r\n' in buf:   # status line and headers
+                hd, _, rest = bytes(buf).partition(b'\r\n\r\n')
+                lines = hd.decode('latin-1').split('\r\n')
+                m = re.match(r'^HTTP/1\.[01] (\d{3}) ', lines[0] + ' ')
+                cl = [l.split(':', 1)[1].strip() for l in lines[1:] if l.lower().startswith('content-length:')]
+                if not m or len(cl) != 1 or not cl[0].isdigit():
+                    raise Bad('remote: bad answer')
+                status, need = int(m.group(1)), int(cl[0])
+                if need > cap:
+                    raise Bad('remote: answer too large')
+                buf = bytearray(rest)
+            elif need is None and len(buf) > 65536:
+                raise Bad('remote: bad answer')
+        if need is None or len(buf) < need:
+            raise Bad('remote: bad answer')
+        return status, bytes(buf[:need])
+
+
+def _num(v, default=0):
+    if isinstance(v, bool) or not isinstance(v, (int, float)) or (isinstance(v, float) and not math.isfinite(v)):
+        return default
+    return v
+
+
+_RMAX = 2 ** 50   # numbers of another server are kept within 0..2^50 (a petabyte; sums over many servers stay PHP ints)
+_RROWS = 400      # rows per chart/table list of another server (the longest today: 366 days, or 289 five-minute steps)
+
+
+def _rint(v, default=0):
+    """A whole number >= 0 from another server's answer, or default when it is not a finite number."""
+    n = _num(v, None)
+    return default if n is None else int(min(max(n, 0), _RMAX))
+
+
+def _rflt(v, default=None):
+    """A number >= 0 from another server's answer, or default (None: a gap in a chart)."""
+    n = _num(v, None)
+    return default if n is None else float(min(max(n, 0), _RMAX))
+
+
+def _rstr(v, default='', cap=300):
+    return v[:cap] if isinstance(v, str) else default
+
+
+def _rstrs(v, cap):
+    return [x[:300] for x in v[:cap] if isinstance(x, str)] if isinstance(v, list) else []
+
+
+def _rday(v):
+    """A Y-m-d day of another server's answer, or None."""
+    if isinstance(v, str) and re.match(r'^\d{4}-\d{2}-\d{2}\Z', v):
+        try:
+            datetime.date(*map(int, v.split('-')))   # not time.strptime: srv.overall cleans answers in threads
+            return v
+        except ValueError:
+            pass
+    return None
+
+
+def _rrows(v, width, day=False, num=_rflt):
+    """Rows of a chart or table of another server: [timestamp (day=True: a Y-m-d day), width-1 numbers]. A row whose first
+    cell is bad or that has too few cells is left out; a cell that is not a number becomes num()'s default."""
+    out = []
+    for r in v[:_RROWS] if isinstance(v, list) else []:
+        if not isinstance(r, list) or len(r) < width:
+            continue
+        k = _rday(r[0]) if day else _rint(r[0], None)
+        if k is not None:
+            out.append([k] + [num(x) for x in r[1:width]])
+    return out
+
+
+def _rlog(v):
+    v = v if isinstance(v, dict) else {}
+    o = {'exists': v.get('exists') is True, 'noq': v.get('noq') is True, 'v11': v.get('v11') is True}
+    if o['exists']:
+        o.update(size=_rint(v.get('size')), mtime=_rint(v.get('mtime')))
+    return o
+
+
+def _rwired(v):
+    if not isinstance(v, dict):
+        return None
+    return {'blocks': _rint(v.get('blocks')), 'noq': _rint(v.get('noq')), 'old': _rint(v.get('old')),
+            'missing': [x for x in _rstrs(v.get('missing'), 17) if RE_SITE_HOST.match(x)]}
+
+
+def _rsite(x, counts=True):
+    """A site row of another server (site.list, srv.overview), or the site of site.visits (counts=False); None if unusable."""
+    if not isinstance(x, dict) or not isinstance(x.get('host'), str) or not RE_SITE_HOST.match(x['host']):
+        return None
+    h = x['host']
+    o = {'host': h, 'label': x['label'] if isinstance(x.get('label'), str) and RE_LABEL.match(x['label']) else h,
+         'aliases': [a for a in _rstrs(x.get('aliases'), 16) if RE_SITE_HOST.match(a)],
+         'url': x['url'] if isinstance(x.get('url'), str) and RE_SITE_URL.match(x['url']) else 'https://%s/' % h}
+    if counts:
+        for k in ('today', 'd7', 'd30'):
+            v = x.get(k) if isinstance(x.get(k), dict) else {}
+            o[k] = {c: _rint(v.get(c)) for c in ('pv', 'uv', 'req', 'bytes', 's4', 's5')}
+        o['spark'] = [_rint(v) for v in x['spark'][:_RROWS]] if isinstance(x.get('spark'), list) else []
+        o['last'] = _rint(x.get('last'), None)
+        o['wired'] = _rwired(x.get('wired'))
+        o['registry'] = x.get('registry') is True
+    return o
+
+
+def _rsites(v):
+    return [r for r in (_rsite(x) for x in v[:MAX_SITES]) if r] if isinstance(v, list) else []
+
+
+def _rclean_overview(d):
+    o = {'name': _rstr(d.get('name'), None, 60), 'label': _rstr(d.get('label'), None, 60), 'hostname': _rstr(d.get('hostname'), '', 253)}
+    for k in ('cpus', 'uptime', 'mem_total', 'mem_avail', 'swap_total', 'swap_free', 'time'):
+        o[k] = _rint(d.get(k))
+    la = d.get('load') if isinstance(d.get('load'), list) else []
+    o['load'] = ([_rflt(x, 0.0) for x in la[:3]] + [0.0, 0.0, 0.0])[:3]
+    o['error'] = _rstr(d.get('error'), None)
+    o['hosting'] = d.get('hosting') is True
+    o['units'] = []
+    for u in d['units'][:500] if isinstance(d.get('units'), list) else []:
+        if isinstance(u, dict) and isinstance(u.get('unit'), str):
+            o['units'].append({'unit': u['unit'][:120], 'label': _rstr(u.get('label'), u['unit'][:120], 120),
+                               'group': _rstr(u.get('group'), '', 120), 'type': _rstr(u.get('type'), 'service', 20),
+                               'state': _rstr(u.get('state'), 'unknown', 40), 'active': _rstr(u.get('active'), '', 40),
+                               'sub': _rstr(u.get('sub'), '', 40), 'cpu': _rflt(u.get('cpu')), 'mem': _rint(u.get('mem'), None)})
+    o['disks'] = []
+    for k in d['disks'][:50] if isinstance(d.get('disks'), list) else []:
+        if isinstance(k, dict):
+            x = {'path': _rstr(k.get('path'), '?', 200), 'mounted': k.get('mounted') is True}
+            if x['mounted']:
+                x.update({c: _rint(k.get(c)) for c in ('total', 'used', 'avail', 'files', 'fused', 'favail')})
+            o['disks'].append(x)
+    ct, f = d.get('containers'), d.get('f2b')
+    o['containers'] = {'total': _rint(ct.get('total')), 'running': _rint(ct.get('running')), 'stopped': _rstrs(ct.get('stopped'), 30),
+                       'error': _rstr(ct.get('error'), None)} if isinstance(ct, dict) else None
+    o['f2b'] = {'banned': _rint(f.get('banned')), 'jails': {str(j)[:60]: _rint(n) for j, n in list(f['jails'].items())[:50]}
+                if isinstance(f.get('jails'), dict) else {}} if isinstance(f, dict) else None
+    o['today'] = _rday(d.get('today'))
+    o['cpu'], o['cpu_ts'] = _rflt(d.get('cpu')), _rint(d.get('cpu_ts'), None)
+    o['series'] = _rrows(d.get('series'), 6)
+    o['net_days'] = _rrows(d.get('net_days'), 3, day=True, num=_rint)
+    o['net_since'] = _rint(d.get('net_since'), None)
+    o['vdays'] = _rrows(d.get('vdays'), 6, day=True, num=_rint)
+    o['sites'] = _rsites(d['sites']) if isinstance(d.get('sites'), list) else None
+    o['log'] = _rlog(d.get('log'))
+    return o
+
+
+def _rclean_site_list(d):
+    return {'range': d['range'] if isinstance(d.get('range'), str) and d['range'] in ('24h', '7d') else '24h', 'bucket': _rint(d.get('bucket'), 3600),
+            'n': _rint(d.get('n')), 'sites': _rsites(d.get('sites')), 'log': _rlog(d.get('log')),
+            'traffic_err': _rstr(d.get('traffic_err'), None), 'configured': d.get('configured') is True,
+            'error': _rstr(d.get('error'), None), 'has_sites': d.get('has_sites') is True,
+            'name': _rstr(d.get('name'), None, 60), 'label': _rstr(d.get('label'), None, 60)}
+
+
+def _rclean_site_visits(d):
+    site = _rsite(d.get('site'), counts=False)
+    if site is None:
+        raise Bad('remote: bad answer')
+    b = _rint(d.get('bucket'))
+    t = d.get('tops') if isinstance(d.get('tops'), dict) else {}
+    hours = d.get('hours') if isinstance(d.get('hours'), list) else []
+    return {'range': d['range'] if isinstance(d.get('range'), str) and d['range'] in RANGES else '24h', 'bucket': b if 60 <= b <= 31 * 86400 else 3600, 'site': site,
+            'web': _rrows(d.get('web'), 6), 'days': _rrows(d.get('days'), 9, day=True, num=_rint),
+            'tops': {k: [[x[0][:300], _rint(x[1])] for x in (t[k][:100] if isinstance(t.get(k), list) else [])
+                         if isinstance(x, list) and len(x) >= 2 and isinstance(x[0], str)] for k in ('p', 'r', 'b', 'e')},
+            'hours': ([_rint(x) for x in hours[:24]] + [0] * 24)[:24], 'last': _rint(d.get('last'), None),
+            'wired': _rwired(d.get('wired')), 'log': _rlog(d.get('log')), 'traffic_err': _rstr(d.get('traffic_err'), None)}
+
+
+REMOTE_CLEAN_C = {'srv.overview': _rclean_overview, 'site.list': _rclean_site_list, 'site.visits': _rclean_site_visits}
+
+
+def remote_clean(op, d):
+    """Defence in depth for answers of another server: the numbers the pages print must be numbers (a compromised remote
+    must not slip markup into them). PHP casts them at output too.
+    v1.6 part C: srv.overview, site.list and site.visits answers are rebuilt key by key, with only the keys the pages read,
+    each of the type they expect (a page that shows every server must not fail because one answer is malformed). A page
+    that starts reading a new key of these answers needs it added here."""
+    if op not in ('sys.health', 'metrics.sys', 'srv.list') and op not in REMOTE_CLEAN_C:
+        return d
+    if not isinstance(d, dict):
+        raise Bad('remote: bad answer')
+    if op in REMOTE_CLEAN_C:
+        return REMOTE_CLEAN_C[op](d)
+    if op == 'sys.health':
+        for k in ('cpus', 'mem_total', 'mem_avail', 'swap_total', 'swap_free', 'disk_total', 'disk_free', 'uptime'):
+            d[k] = int(_num(d.get(k)))
+        la = d.get('load') if isinstance(d.get('load'), list) else []
+        d['load'] = ([_num(x, 0.0) for x in la] + [0.0, 0.0, 0.0])[:3]
+        d['units'] = [u for u in d.get('units') or [] if isinstance(u, dict)] if isinstance(d.get('units'), list) else []
+    elif op == 'metrics.sys':
+        d['cpus'] = _num(d.get('cpus'), 1)
+        d['bucket'] = _num(d.get('bucket'), 60)
+    else:
+        d['cores'] = int(_num(d.get('cores')))
+        d['time'] = int(_num(d.get('time')))
+        for u in d.get('services') if isinstance(d.get('services'), list) else []:
+            if isinstance(u, dict):
+                n = _num(u.get('restarts'), None)
+                u['restarts'] = None if n is None else int(n)
+                if isinstance(u.get('job'), dict):
+                    n = _num(u['job'].get('restarts'), None)
+                    u['job']['restarts'] = None if n is None else int(n)
+    return d
+
+
+def op_remote(args, actor):
+    """Run an allowlisted read or action on another server listed in server.json "remotes", through its onwebs-agent."""
+    import ssl
+    sc = need_conf()
+    name = s(args, 'server', RE_SRV_NAME)
+    r = next((x for x in sc['remotes'] if x['name'] == name), None)
+    if not r:
+        raise Bad('unknown server')
+    op = s(args, 'op', RE_OPNAME)
+    if op not in REMOTE_OPS:
+        raise Bad('op not allowed on a remote server')
+    a = args.get('args') if args.get('args') is not None else {}
+    if not isinstance(a, dict) or 'user' in a:
+        raise Bad('invalid args')
+    body = json.dumps({'op': op, 'args': a, 'from': sc['name'], 'actor': str(actor)[:80]}, ensure_ascii=False).encode()
+    if len(body) > 60 * 1024:
+        raise Bad('request too large')
+    secret = read_secret(r['secret_file'])
+    ts, nonce = str(int(time.time())), secrets.token_hex(16)
+    hdr = {'Content-Type': 'application/json', 'X-OWP-Ts': ts, 'X-OWP-Nonce': nonce, 'X-OWP-Sig': owp_sig(secret, ts, nonce, body),
+           'User-Agent': 'onwebs-panel'}
+    action = op in ('srv.action', 'ct.action')
+    try:
+        status, data = remote_post(r, body, hdr, REMOTE_ACTION_DEADLINE if action else REMOTE_DEADLINE,
+                                   REMOTE_MAX if op.startswith('metrics.') else REMOTE_MAX_SMALL)
+    except ssl.SSLCertVerificationError:
+        raise Bad('remote: certificate check failed')
+    except (socket.timeout, TimeoutError):   # an action may have started there: say so, the page then shows the real state
+        raise Bad('remote: no answer in time, the action may still be running there' if action else 'remote: timeout')
+    except ssl.SSLError:
+        raise Bad('remote: TLS error')
+    except OSError:
+        raise Bad('remote: unreachable')
+    try:
+        j = json.loads(data)
+    except ValueError:
+        j = None
+    if status != 200 or not isinstance(j, dict):
+        raise Bad({401: 'remote: signature or clock refused', 403: 'remote: op not allowed there', 413: 'remote: request too large',
+                   429: 'remote: rate limited', 502: 'remote: helper unavailable there'}.get(status, 'remote: HTTP %d' % status))
+    if not j.get('ok'):
+        raise Bad(str(j.get('error') or 'error')[:300])
+    return remote_clean(op, j.get('data'))
+
+
+# =====================================================================================================
+# v1.6 part C — visit statistics of existing sites ("sites" in server.json, a query-free traffic log and site.wire for
+# their nginx server blocks), and the all-servers overview (srv.overview on every server, srv.overall on the panel server).
+# Without a "sites" key nothing here changes what the collector counts or what any page shows.
+# =====================================================================================================
+import fnmatch
+
+RE_SITE_HOST = re.compile(r'^(?=.{1,253}\Z)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+([a-z]{2,24}|xn--[a-z0-9-]{1,59})\Z')   # \Z: no trailing newline
+RE_SITE_URL = re.compile(r'^https?://[a-z0-9.-]{1,253}(:[0-9]{1,5})?(/[A-Za-z0-9._~%/+-]{0,200})?\Z')
+SITE_KEYS = {'host', 'label', 'aliases', 'url'}
+MAX_SITES = 64
+NGX_DIR = '/etc/nginx/'
+NGX_SNIPPET = 'snippets/onwebs-traffic-noq.conf'     # installed by install.sh with TRAFFIC_LOG=noq
+NGX_OLD_SNIPPET = 'snippets/onwebs-traffic.conf'     # v1.1 (TRAFFIC_LOG=1), with the query string
+WIRE_MARK = '# onwebs-panel site.wire'
+WIRE_KEPT = WIRE_MARK + ': inherited log kept'
+WIRE_SWAP = WIRE_MARK + ': was '                     # + the v1.1 include it replaced (site.unwire puts that one back)
+ROOT_ONLY = {'site.wire', 'site.unwire'}            # nginx edits: a root shell only (onwebs-panelctl), never PHP or the agent
+OVERALL_WAIT = REMOTE_DEADLINE + 10   # seconds srv.overall waits for the slowest server: always longer than one whole remote call
+OVERALL_TTL = 30                                     # srv.overall answers from memory this long (every «همه» page asks it)
+OVERALL_SKIP = {'remote: op not allowed there': 300, 'unknown op': 300,     # an older agent/helper there: ask again in 5 min
+                'remote: timeout': 60, 'remote: unreachable': 60, 'overall: timeout': 60}   # down: do not wait again for a minute
+_OV = {'lock': threading.Lock(), 'at': 0.0, 'val': None, 'skip': {}}
+
+
+def _cfg_sites(sites):
+    """server.json "sites": existing sites whose visits are counted from the traffic log (they are not hosting accounts)."""
+    if not isinstance(sites, list) or len(sites) > MAX_SITES:
+        _cfg_bad('"sites" must be a list (max %d)' % MAX_SITES)
+    out, seen = [], set()
+    for n, x in enumerate(sites):
+        where = 'sites[%d]' % n
+        if not isinstance(x, dict) or set(x) - SITE_KEYS:
+            _cfg_bad(where + ': only ' + ', '.join(sorted(SITE_KEYS)) + ' are allowed')
+        h = x.get('host')
+        if not isinstance(h, str) or not RE_SITE_HOST.match(h):
+            _cfg_bad(where + ': "host" must be a host name in lower case')
+        al = x.get('aliases', [])
+        if not isinstance(al, list) or len(al) > 16 or any(not isinstance(a, str) or not RE_SITE_HOST.match(a) for a in al):
+            _cfg_bad(h + ': "aliases" must be a list of host names in lower case (max 16)')
+        for name in [h] + al:
+            if name in seen:
+                _cfg_bad(h + ': %s is listed twice' % name)
+            seen.add(name)
+        url = x.get('url')
+        if url is None:
+            url = 'https://%s/' % h
+        elif not isinstance(url, str) or not RE_SITE_URL.match(url):
+            _cfg_bad(h + ': "url" must be http(s)://host[:port][/path]')
+        out.append({'host': h, 'label': _cfg_label(x.get('label'), h, h), 'aliases': list(al), 'url': url})
+    return out
+
+
+def site_map(sc):
+    """{host or alias: site host} of the server.json sites."""
+    m = {}
+    for x in (sc or {}).get('sites') or []:
+        for n in [x['host']] + x['aliases']:
+            m[n] = x['host']
+    return m
+
+
+def traffic_hosts():
+    """Hosts the visit parser counts: {host: (account, key)}. The registry domains (with www.) as before, plus the sites of
+    server.json with account '' (a name that is in both stays with the registry)."""
+    hm = host_map()
+    sc, _ = server_conf_safe()
+    for n, h in site_map(sc).items():
+        hm.setdefault(n, ('', h))
+    return hm
+
+
+# ----- nginx config reading (for site.wire / site.unwire and the "wired" state on the sites page) -----
+def ngx_tokens(text):
+    """Tokens of an nginx config as nginx reads them: [(kind, value, start, end)], kind 'w' (a word or a quoted string),
+    '{', '}' or ';'. '#' starts a comment only where a word would start; '${' inside a word does not open a block."""
+    out, i, n = [], 0, len(text)
+    while i < n:
+        ch = text[i]
+        if ch in ' \t\r\n':
+            i += 1
+        elif ch == '#':
+            j = text.find('\n', i)
+            i = n if j < 0 else j
+        elif ch in '{};':
+            out.append((ch, ch, i, i + 1))
+            i += 1
+        elif ch in '"\'':
+            j, val = i + 1, []
+            while j < n and text[j] != ch:
+                if text[j] == '\\' and j + 1 < n:
+                    val.append(text[j + 1])
+                    j += 2
+                else:
+                    val.append(text[j])
+                    j += 1
+            out.append(('w', ''.join(val), i, min(j + 1, n)))
+            i = j + 1
+        else:
+            j, val = i, []
+            while j < n:
+                c_ = text[j]
+                if c_ in ' \t\r\n;' or (c_ == '{' and not (j > i and text[j - 1] == '$')):
+                    break
+                if c_ == '\\' and j + 1 < n:
+                    val.append(text[j + 1])
+                    j += 2
+                    continue
+                val.append(c_)
+                j += 1
+            out.append(('w', ''.join(val), i, j))
+            i = j
+    return out
+
+
+def ngx_server_blocks(text, toks=None):
+    """`server { … }` blocks of a config text (the server lines of an upstream are not blocks): offsets, the block's own
+    directives [{'name', 'args', 'start', 'end'}] and how many access_log lines sit in nested blocks (location, if).
+    None when the braces do not balance; such a file is never edited."""
+    toks = ngx_tokens(text) if toks is None else toks
+    blocks, stack, words = [], [], []
+    for kind, val, a, b in toks:
+        if kind == 'w':
+            words.append((val, a))
+        elif kind == ';':
+            srv = next((blk for _, blk in reversed(stack) if blk is not None), None)
+            if words and srv is not None:
+                d = {'name': words[0][0], 'args': [w[0] for w in words[1:]], 'start': words[0][1], 'end': b}
+                if stack[-1][1] is srv:
+                    srv['dirs'].append(d)
+                elif d['name'] == 'access_log':
+                    srv['nested_logs'] += 1
+            words = []
+        elif kind == '{':
+            name = words[0][0] if words else ''
+            blk = None
+            # http server blocks only: not the server lines of an upstream, nor stream/mail servers (no http directives there)
+            if name == 'server' and len(words) == 1 and all(nm not in ('upstream', 'stream', 'mail') for nm, _ in stack):
+                blk = {'start': words[0][1], 'open': a, 'close': None, 'dirs': [], 'nested_logs': 0}
+                blocks.append(blk)
+            stack.append((name, blk))
+            words = []
+        else:
+            if not stack:
+                return None
+            _, blk = stack.pop()
+            if blk is not None:
+                blk['close'] = a
+            words = []
+    return None if stack or words else blocks
+
+
+def _line_of(text, pos):
+    """(start, end) of the line that holds offset pos; end is the offset of its newline (or the end of the text)."""
+    e_ = text.find('\n', pos)
+    return text.rfind('\n', 0, pos) + 1, (len(text) if e_ < 0 else e_)
+
+
+def _server_names(d):
+    return [a.lower() for a in d['args']]
+
+
+def _names(host):
+    """site.wire/unwire act on one name or on a site with its aliases: always a set of lower-case names."""
+    return {host} if isinstance(host, str) else set(host)
+
+
+def _inc_rel(arg):
+    """An include argument as written relative to the nginx directory (an absolute /etc/nginx/... path names the same file)."""
+    return arg[len(NGX_DIR):] if arg.startswith(NGX_DIR) else arg
+
+
+def _is_inc(d, rel):
+    return d['name'] == 'include' and len(d['args']) == 1 and _inc_rel(d['args'][0]) == rel
+
+
+def _block_info(text, blk):
+    return {'line': text.count('\n', 0, blk['start']) + 1, 'listen': [' '.join(d['args']) for d in blk['dirs'] if d['name'] == 'listen']}
+
+
+def wire_text(text, host, inherited, resolve=None):
+    """Add `include snippets/onwebs-traffic-noq.conf;` on a new line right after the server_name line of every server block
+    whose server_name has host (one name, or a list: a site and its aliases; every port), unless it is there already. Any
+    access_log in a block replaces the ones it inherits, so a block without its own access_log also gets the inherited
+    http-level line(s) (`inherited`, marked so site.unwire can take them out again). An access_log in a file the block
+    includes is the block's own too: resolve(include argument) gives the access_log argument lists of that file (None:
+    unknown, then the block is left alone). A v1.1 include (with query strings, same log file) is swapped for the
+    query-free one, marked so site.unwire puts it back. No other line is touched. Returns (new text, [one report per block])."""
+    names = _names(host)
+    toks = ngx_tokens(text)
+    blocks = ngx_server_blocks(text, toks)
+    if blocks is None:
+        return text, ([{'result': 'skipped', 'why': 'braces do not balance; file not changed'}] if any(n in text.lower() for n in names) else [])
+    edits, rep = [], []
+    for blk in blocks:
+        sn = next((d for d in blk['dirs'] if d['name'] == 'server_name' and names & set(_server_names(d))), None)
+        if sn is None:
+            continue
+        info = _block_info(text, blk)
+        info['names'] = [n for n in _server_names(sn) if n in names]
+        old = [d for d in blk['dirs'] if _is_inc(d, NGX_OLD_SNIPPET)]
+        if any(_is_inc(d, NGX_SNIPPET) for d in blk['dirs']):
+            rep.append(dict(info, result='already', **({'why': 'the v1.1 include is there too: every request is logged twice; '
+                                                               'remove it by hand'} if old else {})))
+            continue
+        if old:   # v1.1 (TRAFFIC_LOG=1) writes the query string into the same file: swap that line for the query-free one
+            d = old[0]
+            ls, le = _line_of(text, d['start'])
+            if len(old) > 1 or text[ls:d['start']].strip() or text[d['end']:le] != '' or not re.fullmatch(r'[A-Za-z0-9._/-]+', d['args'][0]):
+                rep.append(dict(info, result='skipped', why='the v1.1 include shares its line with other config; swap it for %s by hand' % NGX_SNIPPET))
+                continue
+            edits.append((d['start'], le, 'include %s;  %s%s' % (NGX_SNIPPET, WIRE_SWAP, d['args'][0])))
+            rep.append(dict(info, result='swapped', why='v1.1 traffic log (with query strings) replaced by the query-free one'))
+            continue
+        own = [d['args'] for d in blk['dirs'] if d['name'] == 'access_log']
+        unread, via = [], []
+        for d in blk['dirs']:
+            if d['name'] == 'include' and len(d['args']) == 1:
+                got = resolve(d['args'][0]) if resolve else []
+                if got is None:
+                    unread.append(d['args'][0])
+                else:
+                    own += got
+                    via += [d['args'][0]] if got else []
+        if unread:
+            rep.append(dict(info, result='skipped', why='cannot read %s (not in the nginx -T output): it may set access_log; '
+                                                        'add the include by hand' % ', '.join(unread)))
+            continue
+        if any(a[:1] == ['@snippet'] for a in own):
+            rep.append(dict(info, result='already', why='the traffic log comes in through %s' % ', '.join(via)))
+            continue
+        if any(a[:1] == ['off'] for a in own):
+            rep.append(dict(info, result='skipped', why='"access_log off" in this block%s would cancel the traffic log too'
+                                                        % (' (through %s)' % ', '.join(via) if via else '')))
+            continue
+        ls = _line_of(text, sn['start'])[0]
+        le = _line_of(text, sn['end'] - 1)[1]
+        # the include goes on a new line after the server_name line; that line must end where a directive ends
+        if any((k in '{}' and sn['end'] <= a < le) or a < le < b for k, _, a, b in toks) or \
+                any(sn['end'] <= d['start'] < le < d['end'] for d in blk['dirs']):
+            rep.append(dict(info, result='skipped', why='a { or } or an unfinished directive is on the server_name line '
+                                                        '(a line is never split); add the include by hand'))
+            continue
+        lead = text[ls:sn['start']]
+        indent = lead if not lead.strip() else re.match(r'[ \t]*', text[_line_of(text, blk['start'])[0]:]).group(0) + '    '
+        kept = [] if own else list(inherited or [])
+        lines = ['include %s;  %s' % (NGX_SNIPPET, WIRE_MARK)] + ['%s;  %s' % (x, WIRE_KEPT) for x in kept]
+        edits.append((le, le, ''.join('\n' + indent + l for l in lines)))
+        rep.append(dict(info, result='added', kept_logs=kept, nested_logs=blk['nested_logs'], **({'logs_from': via} if via else {})))
+    for a, b, ins in sorted(edits, reverse=True):
+        text = text[:a] + ins + text[b:]
+    return text, rep
+
+
+def unwire_text(text, host, inherited=None):
+    """Undo wire_text in the server blocks whose server_name has host (one name or a list): remove the include line(s) of
+    the traffic snippet and the access_log lines marked as kept, and put a swapped v1.1 include back. A line is changed only
+    when it holds nothing but that directive (and a comment)."""
+    names = _names(host)
+    blocks = ngx_server_blocks(text)
+    if blocks is None:
+        return text, ([{'result': 'skipped', 'why': 'braces do not balance; file not changed'}] if any(n in text.lower() for n in names) else [])
+    cuts, rep = [], []
+    for blk in blocks:
+        sn = next((d for d in blk['dirs'] if d['name'] == 'server_name' and names & set(_server_names(d))), None)
+        if sn is None:
+            continue
+        n, why = 0, []
+        for d in blk['dirs']:
+            inc = _is_inc(d, NGX_SNIPPET)
+            if not inc and d['name'] != 'access_log':
+                continue
+            ls, le = _line_of(text, d['start'])
+            after = text[d['end']:le].strip()
+            if not inc and not after.startswith(WIRE_KEPT):
+                continue   # the site's own access_log
+            if text[ls:d['start']].strip() or _line_of(text, d['end'] - 1)[1] != le or (after and not after.startswith('#')):
+                why.append('line %d holds other config too; remove it by hand' % (text.count('\n', 0, ls) + 1))
+                continue
+            was = after[len(WIRE_SWAP):] if inc and after.startswith(WIRE_SWAP) else None
+            if was is not None:   # put the v1.1 include back as it was written
+                if not re.fullmatch(r'[A-Za-z0-9._/-]+', was) or _inc_rel(was) != NGX_OLD_SNIPPET:
+                    why.append('line %d: unknown swap mark; fix it by hand' % (text.count('\n', 0, ls) + 1))
+                    continue
+                cuts.append((d['start'], le, 'include %s;' % was))
+            else:
+                cuts.append((ls, min(le + 1, len(text)), ''))
+            n += 1
+        r = dict(_block_info(text, blk), names=[x for x in _server_names(sn) if x in names], result='removed' if n else 'none', lines=n)
+        if why:
+            r['why'] = '; '.join(why)
+        rep.append(r)
+    for a, b, ins in sorted(cuts, reverse=True):
+        text = text[:a] + ins + text[b:]
+    return text, rep
+
+
+def ngx_dump(dump):
+    """`nginx -T` output -> ({file: text}, [files in the order nginx read them]); the first one is the main config."""
+    parts = re.split(r'^# configuration file (/[^\n]*?):[ \t]*\n', dump, flags=re.M)
+    files, order = {}, []
+    for k in range(1, len(parts) - 1, 2):
+        if parts[k] not in files:
+            order.append(parts[k])
+        files[parts[k]] = parts[k + 1]
+    return files, order
+
+
+def _ngx_quote(w):
+    return w if re.fullmatch(r'[^\s;{}"\'#\\]+', w) else '"' + w.replace('\\', '\\\\').replace('"', '\\"') + '"'
+
+
+def ngx_glob_match(path, pat):
+    """nginx reads include patterns with glob(3): '*', '?' and '[...]' never match a '/', and a name that starts with '.'
+    only matches a pattern part that does too (fnmatch alone lets '*' cross '/')."""
+    a, b = path.split('/'), pat.split('/')
+    return len(a) == len(b) and all(fnmatch.fnmatchcase(x, y) and (y.startswith('.') or not x.startswith('.')) for x, y in zip(a, b))
+
+
+def _ngx_pat(order, arg):
+    """An include argument as an absolute pattern: relative ones are read from the directory of the main config."""
+    return arg if arg.startswith('/') else os.path.dirname(order[0]) + '/' + arg
+
+
+def ngx_include_logs(files, order, arg, depth=0):
+    """What `include arg;` inside a server block adds to that block's logging: the access_log argument lists at the top level
+    of the file(s) it reads (nested includes followed), ['@snippet', name] for the panel's traffic snippets. None when a
+    file it names is not in the `nginx -T` dump (then nobody can tell)."""
+    if not order or depth > 10:
+        return None
+    if _inc_rel(arg) in (NGX_SNIPPET, NGX_OLD_SNIPPET):
+        return [['@snippet', _inc_rel(arg)]]
+    hits = [f for f in order if ngx_glob_match(f, _ngx_pat(order, arg))]
+    if not hits and not re.search(r'[*?\[]', arg):
+        return None
+    out = []
+    for f in hits:
+        lvl, words = 0, []
+        for kind, val, a, b in ngx_tokens(files.get(f, '')):
+            if kind == 'w':
+                words.append(val)
+            elif kind == ';':
+                if lvl == 0 and words and words[0] == 'access_log':
+                    out.append(words[1:])
+                elif lvl == 0 and len(words) == 2 and words[0] == 'include':
+                    sub = ngx_include_logs(files, order, words[1], depth + 1)
+                    if sub is None:
+                        return None
+                    out += sub
+                words = []
+            elif kind == '{':
+                lvl += 1
+                words = []
+            else:
+                lvl -= 1
+                words = []
+    return out
+
+
+def ngx_file_ctx(files, order):
+    """{file: {blocks it is read inside, e.g. ('http',) or ('stream',)}}, following the includes of an `nginx -T` dump from
+    the main config. A file read inside stream {} or mail {} holds no http server blocks."""
+    out = {}
+
+    def walk(path, ctx, depth):
+        if depth > 10 or ctx in out.get(path, ()):
+            return
+        out.setdefault(path, set()).add(ctx)
+        stack, words = list(ctx), []
+        for kind, val, a, b in ngx_tokens(files.get(path, '')):
+            if kind == 'w':
+                words.append(val)
+            elif kind == ';':
+                if len(words) == 2 and words[0] == 'include':
+                    for f in order:
+                        if ngx_glob_match(f, _ngx_pat(order, words[1])):
+                            walk(f, tuple(stack), depth + 1)
+                words = []
+            elif kind == '{':
+                stack.append(words[0] if words else '')
+                words = []
+            else:
+                if len(stack) > len(ctx):
+                    stack.pop()
+                words = []
+    if order:
+        walk(order[0], (), 0)
+    return out
+
+
+def ngx_http_logs(files, order, default_path='/var/log/nginx/access.log'):
+    """The access_log line(s) a server block without its own inherits: those at the http level of the main config and of the
+    files it includes there, as directive text without ';'. [] when the http level says "access_log off"; nginx's built-in
+    default (default_path, combined format) when the http level has none."""
+    if not order:
+        return None
+    prefix = os.path.dirname(order[0]) + '/'
+    found, seen = [], set()
+
+    def walk(path, ctx, depth):
+        if depth > 10 or (path, tuple(ctx)) in seen:
+            return
+        seen.add((path, tuple(ctx)))
+        text = files.get(path, '')
+        stack, words = list(ctx), []
+        for kind, val, a, b in ngx_tokens(text):
+            if kind == 'w':
+                words.append((val, a))
+            elif kind == ';':
+                if words and stack == ['http'] and words[0][0] == 'access_log':
+                    raw = text[words[0][1]:a].strip()
+                    found.append(raw if '\n' not in raw and '#' not in raw else ' '.join(_ngx_quote(w) for w, _ in words))
+                elif words and stack in ([], ['http']) and words[0][0] == 'include' and len(words) == 2:
+                    pat = words[1][0] if words[1][0].startswith('/') else prefix + words[1][0]
+                    for f in order:
+                        if ngx_glob_match(f, pat):   # glob(3): '*' never crosses a '/'
+                            walk(f, stack, depth + 1)
+                words = []
+            elif kind == '{':
+                stack.append(words[0][0] if words else '')
+                words = []
+            else:
+                if len(stack) > len(ctx):
+                    stack.pop()
+                words = []
+    walk(order[0], [], 0)
+    if any(re.match(r'access_log\s+off\s*$', x) for x in found):   # "off" cancels every access_log of its level
+        return []
+    return found or ['access_log ' + default_path]
+
+
+def ngx_default_log():
+    """nginx's compiled-in access log path (used when the http level names none)."""
+    try:
+        p = run(['nginx', '-V'], check=False, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return '/var/log/nginx/access.log'
+    m = re.search(rb'--http-log-path=(\S+)', p.stderr + p.stdout)
+    v = m.group(1).decode('utf-8', 'replace') if m else ''
+    return v if RE_ABS.match(v) else '/var/log/nginx/access.log'
+
+
+def ngx_enabled_files():
+    """Enabled nginx files that can hold server blocks (sites-enabled/*, conf.d/*.conf), as real paths (symlinks followed)."""
+    out = []
+    for f in sorted(glob.glob(NGX_DIR + 'sites-enabled/*')) + sorted(glob.glob(NGX_DIR + 'conf.d/*.conf')):
+        r = os.path.realpath(f)
+        if os.path.isfile(r) and r not in out:
+            out.append(r)
+    return out
+
+
+def site_wiring(sites):
+    """{site: {'blocks', 'noq', 'old', 'missing'}}: enabled server blocks that name the site (or an alias), how many of them
+    include the query-free traffic snippet or the v1.1 one, and the names of the site in blocks with neither. Read only."""
+    want = {n: x['host'] for x in sites for n in [x['host']] + x['aliases']}
+    out = {x['host']: {'blocks': 0, 'noq': 0, 'old': 0, 'missing': []} for x in sites}
+    if not want:
+        return out
+    for f in ngx_enabled_files():
+        try:
+            with open(f, encoding='utf-8', errors='replace') as fh:
+                text = fh.read(4 * 1024 * 1024)
+        except OSError:
+            continue
+        low = text.lower()
+        if not any(n in low for n in want):
+            continue
+        for blk in ngx_server_blocks(text) or []:
+            sn = [a for d in blk['dirs'] if d['name'] == 'server_name' for a in _server_names(d) if a in want]
+            noq = any(_is_inc(d, NGX_SNIPPET) for d in blk['dirs'])
+            old = any(_is_inc(d, NGX_OLD_SNIPPET) for d in blk['dirs'])
+            for h in {want[a] for a in sn}:
+                o = out[h]
+                o['blocks'] += 1
+                o['noq'] += noq
+                o['old'] += old and not noq
+                if not noq and not old:
+                    o['missing'] += [a for a in sn if want[a] == h and a not in o['missing']]
+    return out
+
+
+def traffic_log_info():
+    try:
+        st = os.stat(TRAFFIC_LOG)
+        info = {'exists': True, 'size': st.st_size, 'mtime': int(st.st_mtime)}
+    except OSError:
+        info = {'exists': False}
+    info.update({'noq': os.path.isfile(NGX_DIR + NGX_SNIPPET), 'v11': os.path.isfile(NGX_DIR + NGX_OLD_SNIPPET)})
+    return info
+
+
+# ----- sites: visit summaries and the per-site page -----
+def sites_summary(sc, rng_='24h'):
+    """Visits of the server.json sites: today, 7 and 30 days (daily table), a zero-filled page-view series for the cards
+    (24h hourly, or 7d in 4-hour steps), the last logged request, and how each site is wired in nginx."""
+    sites = sc['sites']
+    span, bucket, res = (86400, 3600, 0) if rng_ == '24h' else (7 * 86400, 4 * 3600, 1)
+    now_ = int(time.time())
+    first = (now_ - span) // bucket * bucket
+    keys = list(range(first + bucket, now_ // bucket * bucket + bucket, bucket))
+    idx = {k: i for i, k in enumerate(keys)}
+    day = lambda d: time.strftime('%Y-%m-%d', time.localtime(now_ - d * 86400))
+    today, d7, d30 = day(0), day(6), day(29)
+    hosts = [x['host'] for x in sites]
+    cols = ('pv', 'uv', 'req', 'bytes', 's4', 's5')
+    tot = {h: {k: dict.fromkeys(cols, 0) for k in ('today', 'd7', 'd30')} for h in hosts}
+    spark = {h: [0] * len(keys) for h in hosts}
+    last, err = {}, None
+    c = mdb()
+    try:
+        err = st_get(c, 'traffic_err')
+        if hosts:
+            ph = ','.join('?' * len(hosts))
+            for h, d, *v in c.execute('SELECT host, day, pv, uv, req, bytes, s4, s5 FROM day WHERE host IN (%s) AND day>=?' % ph, (*hosts, d30)):
+                for k, inside in (('today', d == today), ('d7', d >= d7), ('d30', True)):
+                    if inside:
+                        for name, x in zip(cols, v):
+                            tot[h][k][name] += x or 0
+            for b, h, pv in c.execute('SELECT (ts/?)*? b, host, SUM(pv) FROM web WHERE r=? AND ts>=? AND host IN (%s) GROUP BY b, host' % ph,
+                                      (bucket, bucket, res, keys[0], *hosts)):
+                if b in idx:
+                    spark[h][idx[b]] = pv or 0
+            for r_ in (0, 1):
+                for h, t_ in c.execute('SELECT host, MAX(ts) FROM web WHERE r=? AND host IN (%s) GROUP BY host' % ph, (r_, *hosts)):
+                    last.setdefault(h, t_)
+    finally:
+        c.close()
+    wired = site_wiring(sites)
+    reg_ = host_map()
+    out = [dict(x, **tot[x['host']], spark=spark[x['host']], last=last.get(x['host']), wired=wired.get(x['host']),
+                registry=x['host'] in reg_) for x in sites]
+    return {'range': rng_, 'bucket': bucket, 'n': len(keys), 'sites': out, 'log': traffic_log_info(), 'traffic_err': err}
+
+
+def op_site_list(args, actor):
+    """The sites of server.json with their visits (read only; also asked of remote servers)."""
+    rng_ = args.get('range') or '24h'
+    if rng_ not in ('24h', '7d'):
+        raise Bad('invalid range')
+    sc, err = server_conf_safe()
+    if sc is None:
+        return {'configured': err is not None, 'error': err, 'has_sites': False, 'sites': [], 'log': traffic_log_info()}
+    out = sites_summary(sc, rng_)
+    out.update({'configured': True, 'error': None, 'has_sites': sc['has_sites'], 'name': sc['name'], 'label': sc['label']})
+    return out
+
+
+def op_site_visits(args, actor):
+    """Visit analytics of one site of server.json (the same numbers the per-domain page of an account shows)."""
+    sc = need_conf()
+    host = s(args, 'host', RE_SITE_HOST)
+    x = next((y for y in sc['sites'] if y['host'] == host), None)
+    if x is None:
+        raise Bad('site not configured')
+    r, (span, bucket, res) = rng(args)
+    c = mdb()
+    try:
+        since = int(time.time()) - span
+        day0 = time.strftime('%Y-%m-%d', time.localtime(since))
+        web = series(c, [('SUM', 'req'), ('SUM', 'bytes'), ('SUM', 'pv'), ('SUM', 's4'), ('SUM', 's5')], 'web', 'AND host=?', (host,), span, bucket, res)
+        days = [list(v) for v in c.execute('SELECT day, pv, uv, req, bytes, bots, s4, s5, mobile FROM day WHERE host=? AND day>=? ORDER BY day', (host, day0))]
+        tops = {k: [list(v) for v in c.execute('SELECT k, SUM(n) FROM top WHERE host=? AND day>=? AND kind=? GROUP BY k ORDER BY 2 DESC LIMIT 15',
+                                               (host, day0, k))] for k in ('p', 'r', 'b', 'e')}
+        hours = [0] * 24   # page views by hour of the day (server time), for the "busy hours" chart
+        for hh, pv in c.execute("SELECT CAST(strftime('%H', ts, 'unixepoch', 'localtime') AS INTEGER), SUM(pv) FROM web WHERE r=? AND host=? AND ts>=? GROUP BY 1",
+                                (res, host, since)):
+            if hh is not None and 0 <= hh < 24:
+                hours[hh] = pv or 0
+        last = c.execute('SELECT MAX(ts) FROM web WHERE r=0 AND host=?', (host,)).fetchone()[0]
+        err = st_get(c, 'traffic_err')
+    finally:
+        c.close()
+    return {'range': r, 'bucket': bucket, 'site': x, 'web': web, 'days': days, 'tops': tops, 'hours': hours, 'last': last,
+            'wired': site_wiring([x]).get(host), 'log': traffic_log_info(), 'traffic_err': err}
+
+
+# ----- all-servers overview -----
+def proc_uptime():
+    with open('/proc/uptime') as f:
+        return int(float(f.read().split()[0]))
+
+
+def meminfo():
+    mem = {}
+    with open('/proc/meminfo') as f:
+        for l in f:
+            k, v = l.split(':', 1)
+            mem[k] = int(v.split()[0]) * 1024
+    return mem
+
+
+def op_srv_overview(args, actor):
+    """Everything the all-servers overview shows about THIS server, in one read-only call (the panel asks each remote once):
+    CPU, load, RAM, disks (bytes + inodes, statvfs only), services and their state, containers, fail2ban bans, network per
+    day, visits per day, the sites, and a 24-hour CPU/RAM/network series."""
+    sc, err = server_conf_safe()
+    mem = meminfo()
+    out = {'name': sc['name'] if sc else None, 'label': sc['label'] if sc else None, 'hostname': os.uname().nodename,
+           'cpus': os.cpu_count(), 'uptime': proc_uptime(), 'load': os.getloadavg(),
+           'mem_total': mem['MemTotal'], 'mem_avail': mem['MemAvailable'], 'swap_total': mem['SwapTotal'], 'swap_free': mem['SwapFree'],
+           'time': int(time.time()), 'error': err, 'hosting': hosting_on()}
+    last = metrics_last()
+    pick = lambda name: last.get(name) or (None, None)
+    if sc and sc['services']:
+        out['units'] = [{'unit': u['unit'], 'label': u['label'], 'group': u['group'], 'type': u['type'], 'state': u['state'],
+                         'active': u['active'], 'sub': u['sub'], 'cpu': pick(u['metric'])[0], 'mem': pick(u['metric'])[1]} for u in srv_status(sc)]
+    else:
+        out['units'] = [{'unit': u, 'label': u, 'group': '', 'type': 'service', 'state': unit_state(u), 'cpu': pick(u)[0], 'mem': pick(u)[1]}
+                        for u in tracked_units(hosting_on())]   # as sys.health: no customer unit with hosting off
+    out['disks'] = [disk_now(p) for p in (sc['disks'] if sc and sc['disks'] else ['/'])]
+    out['containers'] = None
+    if sc and sc['containers'] and sc['containers']['incus']:
+        ct = ct_list(sc)
+        out['containers'] = {'total': len(ct['items']), 'running': sum(1 for x in ct['items'] if x['status'] == 'Running'),
+                             'stopped': [x['name'] for x in ct['items'] if x['status'] != 'Running'][:30], 'error': ct['error']}
+    try:
+        f2b = op_f2b_status({}, actor)
+        out['f2b'] = {'banned': sum(len(v) for v in f2b.values()), 'jails': {k: len(v) for k, v in f2b.items()}}
+    except (OSError, subprocess.SubprocessError):
+        out['f2b'] = None   # fail2ban not installed here
+    day = lambda d: time.strftime('%Y-%m-%d', time.localtime(time.time() - d * 86400))
+    out['today'] = day(0)
+    c = mdb()
+    try:
+        row = c.execute('SELECT ts, cpu FROM sys WHERE r=0 AND cpu IS NOT NULL ORDER BY ts DESC LIMIT 1').fetchone()
+        out['cpu'], out['cpu_ts'] = (row[1], row[0]) if row else (None, None)
+        out['series'] = series(c, ['cpu', 'mem', 'mem_total', 'rx', 'tx'], 'sys', '', (), 86400, 900, 0)
+        out['net_days'] = [list(x) for x in c.execute('SELECT day, rx, tx FROM netday WHERE day>=? ORDER BY day', (day(40),))]
+        out['net_since'] = st_get(c, 'net_since')
+        out['vdays'] = [list(x) for x in c.execute("SELECT day, SUM(pv), SUM(uv), SUM(req), SUM(bytes), SUM(s5) FROM day WHERE instr(host, '/')=0 "
+                                                   "AND day>=? GROUP BY day ORDER BY day", (day(29),))]
+    finally:
+        c.close()
+    out['sites'] = sites_summary(sc, '24h')['sites'] if sc and sc['has_sites'] else None
+    out['log'] = traffic_log_info()
+    return out
+
+
+def op_srv_overall(args, actor):
+    """The all-servers overview on the panel server: srv.overview here and on every remote of server.json at the same time
+    (one signed call per remote, each with its own timeout). A server that does not answer comes back with ok false and why.
+    Every «همه» page asks this, so the answer is kept OVERALL_TTL seconds; a remote that is down or runs an older agent is
+    not asked again for a while (OVERALL_SKIP): no page waits for it each time, and an older agent, which counts every
+    refused op toward blocking this server's address, is not asked over and over."""
+    with _OV['lock']:
+        now = time.time()
+        if _OV['val'] is not None and now - _OV['at'] < OVERALL_TTL:
+            return _OV['val']
+        sc = need_conf()
+        jobs = [{'name': sc['name'], 'label': sc['label'], 'local': True}] + \
+               [{'name': r['name'], 'label': r['label'], 'local': False} for r in sc['remotes']]
+        res = [None] * len(jobs)
+        skip = _OV['skip']
+        for k in [k for k, (until, _) in skip.items() if until <= now]:
+            del skip[k]
+
+        def work(n, j):
+            t0 = time.time()
+            try:
+                d = op_srv_overview({}, actor) if j['local'] else op_remote({'server': j['name'], 'op': 'srv.overview', 'args': {}}, actor)
+                r = {'ok': True, 'data': d}
+            except Bad as e:
+                r = {'ok': False, 'error': str(e)}
+            except Exception as e:   # noqa: one server's trouble never breaks the page
+                r = {'ok': False, 'error': 'internal error: ' + type(e).__name__}
+            r['ms'] = int((time.time() - t0) * 1000)
+            res[n] = r
+        th = []
+        for n, j in enumerate(jobs):
+            if not j['local'] and j['name'] in skip:
+                res[n] = {'ok': False, 'error': skip[j['name']][1], 'ms': 0, 'retry_in': int(skip[j['name']][0] - now)}
+                continue
+            th.append(threading.Thread(target=work, args=(n, j), daemon=True))
+        for x in th:
+            x.start()
+        end = time.time() + OVERALL_WAIT
+        for x in th:
+            x.join(max(0.1, end - time.time()))
+        out = []
+        for n, j in enumerate(jobs):
+            r = dict(res[n]) if res[n] else {'ok': False, 'error': 'overall: timeout', 'ms': OVERALL_WAIT * 1000}
+            if not j['local'] and not r['ok'] and 'retry_in' not in r and r['error'] in OVERALL_SKIP:
+                skip[j['name']] = (now + OVERALL_SKIP[r['error']], r['error'])
+            out.append(dict(j, **r))
+        _OV['val'], _OV['at'] = {'time': int(time.time()), 'servers': out}, time.time()
+        return _OV['val']
+
+
+# ----- site.wire / site.unwire (root shell only) -----
+def write_keep(path, text):
+    """Replace a file in place keeping its mode and owner (path is the real file: a sites-enabled symlink stays a symlink)."""
+    st = os.stat(path)
+    tmp = os.path.join(os.path.dirname(path), '.%s.owp-tmp' % os.path.basename(path))
+    with open(tmp, 'w', encoding='utf-8', newline='') as f:
+        f.write(text)
+    os.chmod(tmp, stat.S_IMODE(st.st_mode))
+    os.chown(tmp, st.st_uid, st.st_gid)
+    os.replace(tmp, path)
+
+
+def site_edit(args, unwire):
+    host = s(args, 'host', RE_SITE_HOST)
+    dry = args.get('dry') is True
+    if not unwire and not os.path.isfile(NGX_DIR + NGX_SNIPPET):
+        raise Bad('%s%s is missing: run install.sh with TRAFFIC_LOG=noq first' % (NGX_DIR, NGX_SNIPPET))
+    sc, _ = server_conf_safe()
+    sm = site_map(sc)
+    # a site of server.json is wired with all its names (host and aliases), whichever of them is given
+    names = sorted(n for n, h in sm.items() if h == sm[host]) if host in sm else [host]
+    p = run(['nginx', '-T'], check=False, timeout=60)
+    if p.returncode != 0:
+        msg = p.stderr.decode('utf-8', 'replace').strip().splitlines()
+        raise Bad('nginx -t fails already, nothing changed: ' + (msg[-1] if msg else 'exit %d' % p.returncode)[:300])
+    files, order = ngx_dump(p.stdout.decode('utf-8', 'replace'))
+    if not order:
+        raise Bad('nginx -T printed no configuration files, nothing changed')
+    inherited = None if unwire else ngx_http_logs(files, order, ngx_default_log())
+    ctx = ngx_file_ctx(files, order)
+    resolve = lambda arg: ngx_include_logs(files, order, arg)
+    report, changes, done = [], [], set()
+    for f in order:
+        real = os.path.realpath(f)
+        if real in done:
+            continue
+        done.add(real)
+        low = files[f].lower()
+        if not any(n in low for n in names):
+            continue
+        where = f if f == real else '%s -> %s' % (f, real)
+        if any({'stream', 'mail'} & set(c) for c in ctx.get(f, ())):
+            report.append({'file': where, 'result': 'skipped', 'why': 'nginx reads it inside stream {} or mail {}; not edited'})
+            continue
+        if not real.startswith(NGX_DIR) or not os.path.isfile(real):
+            report.append({'file': where, 'result': 'skipped', 'why': 'outside /etc/nginx; not edited'})
+            continue
+        try:
+            with open(real, encoding='utf-8', newline='') as fh:
+                old = fh.read()
+        except (OSError, UnicodeDecodeError):
+            report.append({'file': where, 'result': 'skipped', 'why': 'unreadable or not UTF-8; not edited'})
+            continue
+        new, rep = unwire_text(old, names) if unwire else wire_text(old, names, inherited, resolve)
+        report += [dict(r, file=where) for r in rep]
+        if new != old:
+            changes.append((real, old, new))
+    if not any('line' in r for r in report):
+        why = sorted({'%s: %s' % (r['file'], r['why']) for r in report if r.get('why')})
+        raise Bad('no enabled server block has %s in server_name' % ' or '.join(names) + (' (%s)' % '; '.join(why)[:400] if why else ''))
+    out = {'host': host, 'names': names, 'dry': dry, 'changed': False, 'blocks': report, 'files': [x[0] for x in changes]}
+    if not unwire:
+        out['inherited_log'] = inherited
+        acc = host_map().get(host) if host not in sm else None
+        if acc:   # a domain of a hosting account: the collector counts it for that account already
+            out['note'] = 'this host is a domain of hosting account %s: its visits are counted on that account\'s pages' % acc[0]
+        elif host not in sm:
+            out['note'] = 'this host is not in the "sites" of server.json: its visits are not counted until it is listed there'
+    if dry or not changes:
+        return out
+    t0 = time.time()   # a new folder per run (never an earlier run's copies overwritten)
+    rb = os.path.join(ROLLBACK, '%s.%06d-%d%s' % (time.strftime('%F_%H%M%S', time.localtime(t0)), int(t0 % 1 * 1e6), os.getpid(),
+                                                  '-site.unwire' if unwire else '-site.wire'))
+    try:
+        os.makedirs(ROLLBACK, mode=0o700, exist_ok=True)
+        os.makedirs(rb, mode=0o700)
+        for real, _, _ in changes:   # every file is copied before it changes
+            os.makedirs(os.path.dirname(rb + real), mode=0o700, exist_ok=True)
+            shutil.copy2(real, rb + real)
+    except OSError as e:
+        raise Bad('could not keep copies in %s, nothing changed: %s' % (rb, e))
+    written, bad = [], None
+    try:
+        for real, old, new in changes:
+            write_keep(real, new)
+            written.append((real, old))
+        t = run(['nginx', '-t'], check=False, timeout=60)
+        if t.returncode != 0:
+            bad = (t.stderr.decode('utf-8', 'replace').strip().splitlines() or ['exit %d' % t.returncode])[-1]
+    except Exception as e:   # noqa: whatever went wrong, put every file back
+        bad = '%s: %s' % (type(e).__name__, e)
+    if bad:
+        lost = []
+        for real, old in written:
+            try:
+                write_keep(real, old)
+            except Exception:   # noqa: keep restoring the others; the copies are in rb
+                lost.append(real)
+        if lost:
+            raise Bad('nginx -t failed and %s could not be restored: copy them back from %s (%s)' % (', '.join(lost), rb, str(bad)[:200]))
+        raise Bad('nginx -t failed, every file restored (copies in %s): %s' % (rb, str(bad)[:300]))
+    out.update(changed=True, rollback=rb)
+    try:
+        r = run(['systemctl', 'reload', 'nginx'], check=False, timeout=60)
+        err = None if r.returncode == 0 else ((r.stderr or r.stdout or b'').decode('utf-8', 'replace').strip().splitlines() or ['exit %d' % r.returncode])[-1]
+    except (OSError, subprocess.SubprocessError) as e:
+        err = '%s: %s' % (type(e).__name__, e)
+    if err:   # the files are changed and pass nginx -t; nginx uses them at its next reload or start
+        out['reload_error'] = ('systemctl reload nginx failed: %s; the files are changed and pass nginx -t (copies in %s)' % (err[:200], rb))
+    return out
+
+
+def op_site_wire(args, actor):
+    return site_edit(args, False)
+
+
+def op_site_unwire(args, actor):
+    return site_edit(args, True)
+
+
 OPS = {
     'audit.tail': op_audit_tail,
     'sys.health': op_sys_health, 'svc.restart': op_svc_restart,
@@ -3464,11 +5272,38 @@ OPS = {
     'trash.list': op_trash_list, 'trash.restore': op_trash_restore, 'trash.purge': op_trash_purge,
     'domain.trash': op_domain_trash, 'domain.restore': op_domain_restore, 'domain.purge': op_domain_purge, 'url.list': op_url_list,
     'url.sub_set': op_url_sub_set,
+    'srv.servers': op_srv_servers, 'srv.list': op_srv_list, 'srv.logs': op_srv_logs, 'srv.action': op_srv_action, 'ct.action': op_ct_action,
+    'remote': op_remote,
+    'site.list': op_site_list, 'site.visits': op_site_visits, 'srv.overview': op_srv_overview, 'srv.overall': op_srv_overall,
+    'site.wire': op_site_wire, 'site.unwire': op_site_unwire,
 }
 READONLY = {'audit.tail', 'sys.health', 'acct.list', 'acct.get', 'db.list', 'fs.list', 'fs.read', 'cron.get', 'logs.list', 'logs.read',
             'backup.list', 'backup.all', 'mail.list', 'qr.svg', 'f2b.status', 'metrics.sys', 'metrics.net', 'metrics.acct', 'metrics.spark', 'metrics.rows',
-            'plan.list', 'dns.check', 'app.list', 'app.get', 'cache.list', 'term.sessions', 'trash.list', 'url.list'}
-NOLOCK = {'app.npm', 'cache.clear', 'trash.purge'}   # long-running, touch only the account's own files: don't block other ops
+            'plan.list', 'dns.check', 'app.list', 'app.get', 'cache.list', 'term.sessions', 'trash.list', 'url.list', 'srv.servers', 'srv.list',
+            'site.list', 'site.visits', 'srv.overview', 'srv.overall'}
+NOLOCK = {'app.npm', 'cache.clear', 'trash.purge',   # long-running, touch only the account's own files: don't block other ops
+          'srv.logs', 'remote'}                       # v1.6: journal reads and remote calls (the remote server locks its own ops)
+# v1.6 hosting switch ("hosting": false in panel.json): only these server-level ops still run. Everything else (accounts,
+# domains, PHP, SSL, databases, files, cron, apps, plans, terminal, caches, trash, URL manager, mail, logs and backups of
+# accounts) is refused here, whoever asks. A new op is refused too until it is listed. Read ops that only list accounts
+# answer empty instead, so the owner pages still render.
+HOSTING_FREE = {'audit.tail', 'sys.health', 'svc.restart', 'qr.svg', 'f2b.status', 'f2b.unban',
+                'metrics.sys', 'metrics.net', 'metrics.spark', 'metrics.rows',
+                'srv.servers', 'srv.list', 'srv.logs', 'srv.action', 'ct.action', 'remote',
+                'site.list', 'site.visits', 'srv.overview', 'srv.overall', 'site.wire', 'site.unwire'}   # v1.6 part C
+HOSTING_EMPTY = {'acct.list': dict, 'url.list': list, 'plan.list': dict,
+                 'term.sessions': lambda: {'accounts': [], 'recent': []}, 'backup.all': lambda: {'days': [], 'log': []}}
+
+
+def dispatch(op, args, actor):
+    hf = hosting_flag()
+    if hf is not True and (op not in HOSTING_FREE or 'user' in args):   # any op scoped to an account is hosting work
+        if hf is None:   # fail closed, but say why (a typo in a hand-edited panel.json must not look like "hosting off")
+            raise Bad('panel.json is not valid JSON')
+        if op in HOSTING_EMPTY and 'user' not in args:
+            return HOSTING_EMPTY[op]()
+        raise Bad('hosting features are off on this server')
+    return OPS[op](args, actor)
 
 
 def handle(conn):
@@ -3497,15 +5332,19 @@ def handle(conn):
     except (ValueError, Bad) as e:
         conn.sendall(json.dumps({'ok': False, 'error': str(e) or 'bad request'}).encode() + b'\n')
         return
+    if op in ROOT_ONLY and uid != 0:   # v1.6 part C: PHP and the remote agent run as the panel user; nginx edits are root's
+        audit(actor, op, args, False, 'root only')
+        conn.sendall(b'{"ok":false,"error":"root only"}\n')
+        return
     conn.settimeout(None)
     try:
         if op in READONLY or op in NOLOCK:
-            data = OPS[op](args, actor)
+            data = dispatch(op, args, actor)
         else:
             with LOCK:
-                data = OPS[op](args, actor)
+                data = dispatch(op, args, actor)
         resp = {'ok': True, 'data': data}
-        if op not in READONLY:
+        if op not in READONLY and not (op == 'remote' and args.get('op') in READONLY):   # remote reads are not audited either
             audit(actor, op, args, True)
     except Bad as e:
         resp = {'ok': False, 'error': str(e)}
