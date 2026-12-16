@@ -1,0 +1,12 @@
+# OnWebs: touch <app dir>/tmp/restart.txt -> restart the Node app (Passenger-style).
+# Instance = app name of onwebs-node@<app> (folder /home/onwebsi/<app>) or a panel unit ow-app-*;
+# apps in another folder get a drop-in from `node-restart enable <app>` (reads the app unit's WorkingDirectory).
+[Unit]
+Description=Watch tmp/restart.txt of Node app %i
+
+[Path]
+PathChanged=/home/onwebsi/%i/tmp/restart.txt
+PathModified=/home/onwebsi/%i/tmp/restart.txt
+
+[Install]
+WantedBy=multi-user.target

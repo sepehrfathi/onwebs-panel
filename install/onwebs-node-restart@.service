@@ -1,0 +1,9 @@
+# Started by onwebs-node-restart@%i.path. Waits 10 s first, so several touches within 10 s give one restart
+# (while this oneshot runs, further triggers are merged into it). A stopped/suspended app is not started.
+[Unit]
+Description=Restart Node app %i (tmp/restart.txt touched)
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/onwebs-panel/node-restart run %i
+TimeoutStartSec=300

@@ -1,0 +1,92 @@
+#!/bin/bash
+# OnWebs: restart a Node app when its <app dir>/tmp/restart.txt is touched (Passenger-style).
+#   node-restart run <inst>      used by onwebs-node-restart@<inst>.service (waits 10 s so a burst of touches = one restart)
+#   node-restart enable <inst>   create <app dir>/tmp (as the app's user) and enable the watcher
+#   node-restart disable <inst>  stop + disable the watcher, remove its drop-in
+#   node-restart sync            enable the watcher for every onwebs-node@* and ow-app-* unit
+# <inst> = the part after "onwebs-node@" (e.g. mali) or a panel unit name (ow-app-<user>-<domain>).
+# The app folder is read from the app unit's WorkingDirectory; the path unit template defaults to /home/onwebsi/%i
+# (same as onwebs-node@.service), other folders get a drop-in.
+set -u
+PATH=/usr/sbin:/usr/bin:/sbin:/bin
+DEBOUNCE=${DEBOUNCE:-10}
+
+target() {
+    case "$1" in
+        ow-app-*) echo "$1.service" ;;
+        *) echo "onwebs-node@$1.service" ;;
+    esac
+}
+
+check_inst() {
+    [[ "${1:-}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$ ]] || { echo "invalid app name: ${1:-}" >&2; exit 2; }
+}
+
+prop() { systemctl show -p "$2" --value "$1" 2>/dev/null; }
+
+do_run() {
+    local unit; unit=$(target "$1")
+    sleep "$DEBOUNCE"
+    local st; st=$(prop "$unit" ActiveState)
+    case "$st" in
+        active|activating|reloading|failed) ;;
+        *) echo "$unit is $st (stopped on purpose / suspended): not starting it"; return 0 ;;
+    esac
+    echo "restart.txt touched: restarting $unit"
+    systemctl reset-failed "$unit" 2>/dev/null || true
+    systemctl restart "$unit"
+}
+
+do_enable() {
+    local inst=$1 unit wd user dropdir
+    unit=$(target "$inst")
+    [ "$(prop "$unit" LoadState)" = loaded ] || { echo "skip $inst: $unit not found" >&2; return 1; }
+    wd=$(prop "$unit" WorkingDirectory); wd=${wd%/}; user=$(prop "$unit" User)
+    case "$wd" in /home/?*) ;; *) echo "skip $inst: unexpected WorkingDirectory '$wd'" >&2; return 1 ;; esac
+    [ -n "$user" ] && id "$user" >/dev/null 2>&1 || { echo "skip $inst: no User= in $unit" >&2; return 1; }
+    [ -d "$wd" ] || { echo "skip $inst: $wd missing" >&2; return 1; }
+    # tmp folder made by the app's own user (never follows a symlink as root)
+    [ -d "$wd/tmp" ] || runuser -u "$user" -- mkdir -p "$wd/tmp" || { echo "cannot create $wd/tmp as $user" >&2; return 1; }
+    dropdir="/etc/systemd/system/onwebs-node-restart@$inst.path.d"
+    if [ "$wd" != "/home/onwebsi/$inst" ]; then
+        mkdir -p "$dropdir"
+        printf '# written by node-restart enable (app folder from %s)\n[Path]\nPathChanged=\nPathModified=\nPathChanged=%s/tmp/restart.txt\nPathModified=%s/tmp/restart.txt\n' \
+            "$unit" "$wd" "$wd" > "$dropdir/folder.conf"
+        chmod 644 "$dropdir/folder.conf"
+    else
+        rm -f "$dropdir/folder.conf"; rmdir "$dropdir" 2>/dev/null || true
+    fi
+    systemctl daemon-reload
+    systemctl enable --now "onwebs-node-restart@$inst.path" >/dev/null 2>&1 \
+        && echo "watching $wd/tmp/restart.txt -> $unit" \
+        || { echo "enable failed for $inst" >&2; return 1; }
+}
+
+do_disable() {
+    local inst=$1
+    systemctl disable --now "onwebs-node-restart@$inst.path" >/dev/null 2>&1 || true
+    rm -rf "/etc/systemd/system/onwebs-node-restart@$inst.path.d"
+    systemctl daemon-reload
+    echo "watcher off for $inst"
+}
+
+do_sync() {
+    local u rc=0
+    for u in $(systemctl list-units --all --type=service --no-legend --plain 'onwebs-node@*' 'ow-app-*' | awk '{print $1}'); do
+        case "$u" in
+            onwebs-node@*.service) u=${u#onwebs-node@}; u=${u%.service} ;;
+            ow-app-*.service) u=${u%.service} ;;
+            *) continue ;;
+        esac
+        do_enable "$u" || rc=1
+    done
+    return $rc
+}
+
+case "${1:-}" in
+    run) check_inst "${2:-}"; do_run "$2" ;;
+    enable) check_inst "${2:-}"; do_enable "$2" ;;
+    disable) check_inst "${2:-}"; do_disable "$2" ;;
+    sync) do_sync ;;
+    *) echo "usage: node-restart run|enable|disable <app> | sync" >&2; exit 2 ;;
+esac
