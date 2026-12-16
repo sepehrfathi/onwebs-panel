@@ -24,7 +24,7 @@ Owner panel on one hostname, client panel on another; every privileged action go
 - **پکیج‌های میزبانی:** دیسک، رم، CPU، تعداد دامنه/دیتابیس/ایمیل/اپ Node، ترافیک و ترمینال؛ سقف‌ها با systemd slice و در خود پنل اعمال می‌شوند.
 - **URL Manager:** همه‌ی دامنه‌ها، سایت‌ها و سرویس‌ها در یک جدول با وضعیت DNS و SSL و کارهای سریع.
 - **سطل زباله:** حذف فایل و دامنه دومرحله‌ای است؛ اول به سطل زباله، بعد حذف همیشگی (پاک‌سازی خودکار بعد از ۳۰ روز).
-- **اپ‌های Node.js:** ساخت سرویس Node با دامنه، پورت خودکار، env، لاگ، npm و ری‌استارت؛ با کاربر خود اکانت و سقف رم پکیج.
+- **اپ‌های Node.js:** ساخت سرویس Node با دامنه، پورت خودکار، env، لاگ، npm و ری‌استارت؛ با کاربر خود اکانت و سقف رم پکیج. با لمس فایل `tmp/restart.txt` داخل پوشه‌ی اپ، اپ خودکار ری‌استارت می‌شود (مثل Passenger).
 - **مدیریت کش:** پاک کردن کش وردپرس/Laravel/Next.js و تازه کردن OPcache.
 - **ترمینال وب:** فقط برای مدیر، روی هر اکانت با کاربر خود همان اکانت (هرگز root)؛ مشتری فقط اگر مدیر برای اکانتش باز کند (بستن دسترسی، ترمینال باز مشتری را فوراً می‌بندد). کد دومرحله‌ای تازه، بلیت یک‌بارمصرف، بسته شدن بعد از بیکاری و ثبت کامل جلسه.
 
@@ -39,6 +39,8 @@ Owner panel on one hostname, client panel on another; every privileged action go
 **v1.3 (English):** passkey (WebAuthn) sign-in: password-less login, passkey as the second step after the password, passkey to unlock the web terminal; up to 3 named passkeys per user on the security page (adding one needs the current password); passkey failures feed the fail2ban jail.
 
 **v1.1 (English):** usage charts and capacity forecast; per-domain visit analytics from nginx logs; hosting plans enforced with systemd slices; URL Manager; two-step delete with Trash; Node.js apps as hardened systemd units; cache management; web terminal (xterm.js; owner-only by default, opened per account for a client by the owner; runs as the account user behind a fresh TOTP code, one-time ticket, idle timeout, recorded).
+
+**v1.6 (English):** a Node app restarts when `<app dir>/tmp/restart.txt` is touched (debounced, one restart per burst; stopped or suspended apps are not started); system accounts can live outside `/home` (`"system": true` with an absolute `"home"` in accounts.json, e.g. `/srv/<user>`), and disk and file views use that folder.
 
 ### نسخه‌ی ۱.۲ / Version 1.2
 - نمای کارتی URL Manager با نمودار کوچک بازدید جلوی هر دامنه، بنر خلاصه (بازدید، ترافیک، موارد نیازمند توجه)، مرتب‌سازی و جستجو.

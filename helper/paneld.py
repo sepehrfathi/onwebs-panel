@@ -545,9 +545,15 @@ def cert_info(domain):
     return {'expires': exp.strftime('%F'), 'days': (exp - datetime.datetime.utcnow()).days, 'cert': os.path.basename(os.path.dirname(x[0]))}
 
 
+def acct_home(u, a):
+    """Home of an account: /home/<user>, or the 'home' key of a system account that lives elsewhere (e.g. /srv/<user>)."""
+    h = a.get('home')
+    return h if (a.get('system') and h and os.path.isabs(h)) else '/home/' + u
+
+
 def acct_view(u, a):
     v = dict(a)
-    home = '/home/' + u
+    home = acct_home(u, a)
     if a.get('volume') and os.path.ismount(home):
         st = os.statvfs(home)
         v['disk_total'] = st.f_blocks * st.f_frsize
@@ -1008,6 +1014,7 @@ def op_acct_delete(args, actor):
             if os.path.exists(p):
                 backup_cfg(p); os.unlink(p)
         if d.get('unit'):
+            restart_watch(d['unit'], False)
             run(['systemctl', 'disable', '--now', d['unit']], check=False)
         if d.get('managed'):
             for p in ('/etc/systemd/system/%s.service' % d['unit'], d.get('envfile')):
@@ -1760,7 +1767,7 @@ def collect():
         dk = None
         if disk_due:
             a = accts[u]
-            home = '/home/' + u
+            home = acct_home(u, a)
             if a.get('volume') and os.path.ismount(home):
                 s2 = os.statvfs(home)
                 dk = (s2.f_blocks - s2.f_bfree) * s2.f_frsize
@@ -2573,6 +2580,17 @@ def write_app_unit(u, x):
     run(['systemctl', 'daemon-reload'])
 
 
+NODE_RESTART = '/usr/local/lib/onwebs-panel/node-restart'
+
+
+def restart_watch(unit, on):
+    """tmp/restart.txt watcher (onwebs-node-restart@<inst>.path) for a Node app unit; never fails the caller."""
+    inst = unit[len('onwebs-node@'):] if unit.startswith('onwebs-node@') else unit
+    inst = inst[:-8] if inst.endswith('.service') else inst
+    if os.path.exists(NODE_RESTART) and re.match(r'^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$', inst):
+        run([NODE_RESTART, 'enable' if on else 'disable', inst], check=False, timeout=60)
+
+
 def op_app_list(args, actor):
     u, a = acct(args)
     out = []
@@ -2655,6 +2673,7 @@ def op_app_create(args, actor):
         reload_web(apache=False)
         raise
     run(['systemctl', 'enable', '--now', slug + '.service'], check=False)
+    restart_watch(slug, True)
     r = reg()
     r['accounts'][u]['domains'].append(x)
     r['accounts'][u]['nginx'].append(nf)
@@ -2767,6 +2786,7 @@ def op_app_delete(args, actor):
         raise Bad('confirmation does not match')
     if not x.get('managed'):
         raise Bad('app set up by hand: change it on the server')
+    restart_watch(x['unit'], False)
     run(['systemctl', 'disable', '--now', x['unit']], check=False)
     for p in ('/etc/systemd/system/%s.service' % x['unit'], x.get('envfile')):
         if p and os.path.exists(p):
@@ -3132,6 +3152,7 @@ def op_domain_trash(args, actor):
         _domain_undo(changes)
         raise
     if x.get('unit'):
+        restart_watch(x['unit'], False)
         run(['systemctl', 'disable', '--now', x['unit']], check=False)
     r = reg()
     acc = r['accounts'][u]
@@ -3185,6 +3206,7 @@ def op_domain_restore(args, actor):
     x = it['domain']
     if x.get('unit'):
         run(['systemctl', 'enable', '--now', x['unit']], check=False)
+        restart_watch(x['unit'], True)
     r = reg()
     acc = r['accounts'][u]
     acc['domains'].append(x)

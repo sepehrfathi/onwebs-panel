@@ -112,6 +112,12 @@ install -m 644 "$SRC/install/onwebs-termd.service" "$SRC/install/onwebs-panel-me
 systemctl daemon-reload
 systemctl enable --now onwebs-panel-metrics.timer >/dev/null
 systemctl enable onwebs-termd.service >/dev/null; systemctl restart onwebs-termd.service
+# v1.6: Node apps restart when <app dir>/tmp/restart.txt is touched (Passenger-style self-updaters)
+bk /usr/local/lib/onwebs-panel/node-restart /etc/systemd/system/onwebs-node-restart@.path /etc/systemd/system/onwebs-node-restart@.service
+install -m 755 -o root -g root "$SRC/helper/node-restart" /usr/local/lib/onwebs-panel/node-restart
+install -m 644 "$SRC/install/onwebs-node-restart@.path" "$SRC/install/onwebs-node-restart@.service" /etc/systemd/system/
+systemctl daemon-reload
+/usr/local/lib/onwebs-panel/node-restart sync || log "node-restart sync: some apps skipped (see above)"
 # nginx: per-site traffic log (log_format in conf.d, an include in every site vhost that has its own access_log)
 bk /etc/nginx/conf.d/onwebs-traffic.conf /etc/nginx/snippets/onwebs-traffic.conf
 install -m 644 "$SRC/install/nginx-traffic-format.conf" /etc/nginx/conf.d/onwebs-traffic.conf

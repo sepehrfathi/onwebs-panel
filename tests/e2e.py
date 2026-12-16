@@ -504,6 +504,21 @@ def v11(a, c, secret):
     check('node app runs as account user', usr == TA, (pid, usr))
     ucat = open('/etc/systemd/system/%s.service' % unit).read()
     check('node app memory capped by plan', 'MemoryMax=512M' in ucat and 'onwebs-u-%s.slice' % TA in ucat)
+    pth = 'onwebs-node-restart@%s.path' % unit
+    pst = subprocess.run(['systemctl', 'is-active', pth], capture_output=True, text=True).stdout.strip()
+    dro = '/etc/systemd/system/%s.d/folder.conf' % pth
+    dtxt = open(dro).read() if os.path.exists(dro) else ''
+    check('restart.txt watcher on for new app (own folder, tmp/ made)', pst == 'active' and ('/home/%s/' % TA) in dtxt and os.path.isdir('/home/%s/%s/tmp' % (TA, ND)), (pst, dtxt))
+    wdir = subprocess.run(['systemctl', 'show', '-P', 'WorkingDirectory', unit], capture_output=True, text=True).stdout.strip().rstrip('/')
+    t0 = subprocess.run(['systemctl', 'show', '-P', 'ActiveEnterTimestampMonotonic', unit], capture_output=True, text=True).stdout.strip()
+    for _ in range(3):
+        tch = subprocess.run(['runuser', '-u', TA, '--', 'touch', wdir + '/tmp/restart.txt'], capture_output=True, text=True)
+        time.sleep(1)
+    time.sleep(13)
+    t1 = subprocess.run(['systemctl', 'show', '-P', 'ActiveEnterTimestampMonotonic', unit], capture_output=True, text=True).stdout.strip()
+    nrs = subprocess.run(['journalctl', '-u', 'onwebs-node-restart@%s.service' % unit, '--since', '-30s', '-o', 'cat', '--no-pager'], capture_output=True, text=True).stdout.count('restarting ')
+    check('touch restart.txt (x3) restarts the app once', t1 != t0 and nrs == 1,
+          (t0, t1, nrs, tch.returncode, tch.stderr))
     st, body = c.post('/apps', {'do': 'env', 'domain': ND, 'env': 'FOO=bar\nAPI_KEY=x y'})
     check('env saved', 'ذخیره شد' in body, alerts(body))
     st, body = c.get('/apps?app=' + ND)
@@ -595,6 +610,8 @@ def v11(a, c, secret):
     print('== cleanup v1.1')
     st, body = c.post('/apps', {'do': 'delete', 'domain': ND, 'confirm': ND})
     check('node app deleted', 'اپ حذف شد' in body and subprocess.run(['systemctl', 'is-active', unit], capture_output=True, text=True).stdout.strip() != 'active', alerts(body))
+    check('restart.txt watcher removed with the app', subprocess.run(['systemctl', 'is-enabled', pth], capture_output=True, text=True).stdout.strip() != 'enabled'
+          and not os.path.exists('/etc/systemd/system/%s.d' % pth))
     st, body = a.post('/account/%s/manage' % TA, {'do': 'plan', 'plan': ''})
     st, body = a.post('/plans', {'do': 'delete', 'slug': 'ze2e'})
     check('plan deleted', 'حذف شد' in body, alerts(body))
