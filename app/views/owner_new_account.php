@@ -5,6 +5,8 @@
   <label>نام نمایشی (مثلاً نام مشتری)<input name="label" required maxlength="60"></label>
   <label>دامنه‌ی اصلی<input name="domain" class="ltr" required placeholder="example.ir"></label>
   <label>نام کاربری سرور<input name="user" class="ltr" required pattern="[a-z][a-z0-9]{2,15}" placeholder="example" maxlength="16"><small class="muted">۳ تا ۱۶ نویسه، حروف کوچک انگلیسی و عدد؛ پیشوند دیتابیس‌ها هم همین می‌شود.</small></label>
+  <label class="check"><input type="checkbox" name="box" value="1" checked> کانتینر جدا (پیشنهادی برای فروش)</label>
+  <p class="muted small">وب‌سرور، PHP، اپ‌های Node، کرون و ترمینال این مشتری در یک محیط بسته و با سقف رم و CPU پکیج اجرا می‌شود و به سایت‌های دیگر دسترسی ندارد. انتخاب پکیج لازم است.</p>
   <label>پکیج<select name="plan" data-plan><option value="">بدون پکیج (سقف دیسک دستی، بدون محدودیت دیگر)</option>
     <?php foreach ($plans as $p): ?><option value="<?= h($p['slug']) ?>"><?= h($p['name']) ?> — <?= fa($p['disk_gb']) ?> گیگ، رم <?= fa($p['ram_mb']) ?> مگ</option><?php endforeach; ?></select>
     <small class="muted"><a href="/plans">تعریف پکیج‌ها</a> · با انتخاب پکیج، سقف دیسک از پکیج می‌آید.</small></label>

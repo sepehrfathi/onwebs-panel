@@ -1,0 +1,256 @@
+#!/usr/bin/python3 -I
+"""ow-box — work with the isolated containers (boxes) of the OnWebs hosting panel. Run with sudo.
+
+  ow-box list                               all containers: domain, disk, RAM, state
+  ow-box info <box>                         details of one container
+  ow-box shell <box>                        a shell INSIDE the container (its user, its limits, sees only its own files)
+  ow-box run <box> [--dir D] -- cmd ...     run one command inside the container
+  ow-box put <box> <local-dir> [remote-dir] [--delete]   copy a folder that is on the server into the container
+  ow-box restart <box>                      restart the container's web server, PHP and Node apps
+  ow-box logs <box> [lines]                 last lines of its error/app logs
+  ow-box domain <box> <domain> [folder]     add a PHP/static domain (folder default = public_html if the box still has only its temporary address)
+  ow-box node <box> <domain> <folder> <entry|"npm start">   add a Node app on a domain
+  ow-box ssl <box> <domain>                 Let's Encrypt certificate (DNS must already point here)
+  ow-box php <box> <domain> 8.3|7.4         PHP version of a site
+  ow-box db <box> <name>                    new database + user (<box>_<name>); the password is shown once
+  ow-box import <box> <database> <file.sql|file.sql.gz>
+"""
+import json, os, re, secrets, shutil, socket, string, subprocess, sys
+
+REG = '/etc/onwebs-panel/accounts.json'
+SANDBOX = '/usr/local/lib/onwebs-panel/box-sandbox.conf'
+CRON = '/etc/onwebs-box/%s/cron.json'
+RE_USER = re.compile(r'^[a-z][a-z0-9]{2,15}$')
+
+
+def die(m, code=2):
+    print('ow-box: ' + m, file=sys.stderr)
+    sys.exit(code)
+
+
+def boxes():
+    return {u: a for u, a in json.load(open(REG))['accounts'].items() if a.get('box')}
+
+
+def box(u):
+    if not RE_USER.match(u or ''):
+        die('invalid container name')
+    a = boxes().get(u)
+    if not a:
+        die('no such container: %s (see: ow-box list)' % u)
+    return a
+
+
+def op(op_, **args):
+    s = socket.socket(socket.AF_UNIX)
+    s.connect('/run/onwebs-panel/helper.sock')
+    actor = 'cli:' + (os.environ.get('SUDO_USER') or 'root')
+    s.sendall(json.dumps({'op': op_, 'args': args, 'actor': actor}).encode() + b'\n')
+    buf = b''
+    while True:
+        b = s.recv(65536)
+        if not b:
+            break
+        buf += b
+    r = json.loads(buf)
+    if not r['ok']:
+        die(r['error'], 1)
+    return r['data']
+
+
+def sandbox_args(u, extra=()):
+    out = []
+    for l in open(SANDBOX):
+        l = l.strip()
+        if not l or l.startswith('#'):
+            continue
+        k, v = l.replace('{user}', u).split('=', 1)
+        if k == 'Slice':
+            out.append('--slice=' + v)
+        else:
+            out += ['-p', '%s=%s' % (k, v)]
+    for e in extra:
+        out += ['-p', e]
+    return out
+
+
+def run_in(u, argv, cwd=None, tty=False, maxsec=0, unit=None, node='/opt/node20', stdin=None):
+    home = '/home/' + u
+    extra = ['WorkingDirectory=' + (cwd or home), 'UMask=0022', 'TasksMax=300']
+    if maxsec:
+        extra.append('RuntimeMaxSec=%d' % maxsec)
+    if tty:
+        extra += ['KillSignal=SIGHUP', 'TimeoutStopSec=5']
+    cmd = ['systemd-run', '--quiet', '--collect', '--wait', '--pty' if tty else '--pipe', '--service-type=exec']
+    if unit:
+        cmd.append('--unit=' + unit)
+    cmd += sandbox_args(u, extra)
+    for k, v in {'HOME': home, 'USER': u, 'LOGNAME': u, 'SHELL': '/bin/bash', 'LANG': 'C.UTF-8', 'TERM': 'xterm-256color',
+                 'PATH': node + '/bin:%s/bin:/usr/local/bin:/usr/bin:/bin' % home, 'npm_config_cache': home + '/.npm',
+                 'COMPOSER_HOME': home + '/.composer', 'PS1': u + ':\\w\\$ '}.items():
+        cmd.append('--setenv=%s=%s' % (k, v))
+    return subprocess.run(cmd + ['--'] + argv, stdin=stdin).returncode
+
+
+def inside(u, rel):
+    """Folder in the box; must resolve inside its home (never follow a customer's symlink out of it)."""
+    home = '/home/' + u
+    p = os.path.realpath(os.path.join(home, (rel or '').lstrip('/')))
+    if p != home and not p.startswith(home + '/'):
+        die('folder is outside the container')
+    return p
+
+
+def mb(n):
+    return '%.0f MB' % (n / 1048576) if n < 1 << 30 else '%.2f GB' % (n / (1 << 30))
+
+
+def c_list(a):
+    print('%-10s %-9s %-19s %-9s %s' % ('box', 'state', 'disk', 'ram cap', 'domains'))
+    for u in boxes():
+        v = op('acct.get', user=u)
+        b = v.get('box_state') or {}
+        st = 'suspended' if v.get('suspended') else ('ok' if all(x == 'active' for x in b.get('units', {}).values()) else 'PROBLEM')
+        print('%-10s %-9s %-19s %-9s %s' % (u, st, mb(v['disk_used'] or 0) + ' / ' + mb(v['disk_total'] or 0),
+              '%s MB' % (v.get('plan_info') or {}).get('ram_mb', '-'), ', '.join(d['name'] for d in v['domains'])))
+
+
+def c_info(a):
+    u = a[0]; box(u)
+    v = op('acct.get', user=u)
+    v.pop('nginx', None)
+    print(json.dumps(v, ensure_ascii=False, indent=1))
+
+
+def c_shell(a):
+    u = a[0]; box(u)
+    unit = None; maxsec = 0
+    if '--unit' in a:
+        unit = a[a.index('--unit') + 1]
+        maxsec = 4 * 3600 + 60
+        if not re.match(r'^onwebs-term-[a-z0-9-]{4,60}$', unit):
+            die('invalid unit')
+    return run_in(u, ['/bin/bash', '--norc', '--noprofile', '-i'], tty=True, unit=unit, maxsec=maxsec)
+
+
+def c_run(a):
+    u = a[0]; box(u); a = a[1:]
+    cwd = None; maxsec = 0; node = '/opt/node20'
+    while a and a[0] in ('--dir', '--max', '--node'):
+        k, v = a[0], a[1]; a = a[2:]
+        if k == '--dir':
+            cwd = inside(u, v)
+        elif k == '--max':
+            maxsec = int(v)
+        elif re.match(r'^/opt/node\d+$', v):
+            node = v
+    if a and a[0] == '--':
+        a = a[1:]
+    if not a:
+        die('no command given')
+    return run_in(u, a, cwd=cwd, maxsec=maxsec, node=node)
+
+
+def c_cron(a):
+    """Used by /etc/cron.d/onwebs-box-<box>: run the n-th job of the box inside its sandbox."""
+    u, n = a[0], int(a[1]); b = box(u)
+    if b.get('suspended'):
+        return 0
+    job = json.load(open(CRON % u))[n]
+    return run_in(u, ['/bin/bash', '-c', job['cmd']], maxsec=3600, stdin=subprocess.DEVNULL)
+
+
+def c_put(a):
+    delete = '--delete' in a
+    a = [x for x in a if x != '--delete']
+    u, src = a[0], a[1]; box(u)
+    if not os.path.isdir(src):
+        die('not a folder on the server: ' + src)
+    rel = (a[2] if len(a) > 2 else 'public_html').strip('/')
+    if not rel or '..' in rel.split('/') or rel.split('/')[0] in ('logs', 'tmp'):
+        die('bad target folder')
+    # tar runs as root and only reads; the writer runs inside the container, so it can never touch anything outside it
+    if delete:
+        r = run_in(u, ['find', inside(u, rel), '-mindepth', '1', '-delete']) if os.path.isdir('/home/%s/%s' % (u, rel)) else 0
+        if r:
+            return r
+    run_in(u, ['mkdir', '-p', '--', '/home/%s/%s' % (u, rel)])
+    t = subprocess.Popen(['tar', '-C', src, '--exclude=.git', '-cf', '-', '.'], stdout=subprocess.PIPE)
+    rc = run_in(u, ['tar', '--no-same-owner', '--no-same-permissions', '-xf', '-'], cwd=inside(u, rel), stdin=t.stdout)
+    t.stdout.close()
+    if t.wait() or rc:
+        die('copy failed (container full?)', 1)
+    print('copied to %s:~/%s' % (u, rel))
+
+
+def c_restart(a):
+    box(a[0]); print(json.dumps(op('box.restart', user=a[0])))
+
+
+def c_logs(a):
+    u = a[0]; box(u)
+    n = int(a[1]) if len(a) > 1 else 40
+    for name, size in op('logs.list', user=u).items():
+        if size and 'access' not in name:
+            print('\n===== %s' % name)
+            print('\n'.join(op('logs.read', user=u, name=name, lines=max(10, min(1000, n)))))
+
+
+def c_domain(a):
+    b = box(a[0])
+    folder = a[2] if len(a) > 2 else ('public_html' if len(b['domains']) == 1 else a[1])
+    op('domain.add', user=a[0], domain=a[1].lower(), docroot=folder, php='8.3')
+    print('added: %s -> ~/%s\nnext: point its DNS here, then: sudo ow-box ssl %s %s' % (a[1], folder, a[0], a[1]))
+
+
+def c_node(a):
+    box(a[0])
+    x = op('app.create', user=a[0], domain=a[1].lower(), dir=a[2], entry=a[3], mem_mb=16384)
+    print('Node app on %s: folder ~/%s, start "%s", PORT=%s' % (x['name'], x['dir'], x['entry'], x['port']))
+
+
+def c_ssl(a):
+    box(a[0]); r = op('ssl.issue', user=a[0], domain=a[1].lower(), www=True)
+    print('certificate ok, expires %s' % (r or {}).get('expires'))
+
+
+def c_php(a):
+    box(a[0]); print('PHP ' + op('php.set', user=a[0], domain=a[1].lower(), php=a[2]))
+
+
+def c_db(a):
+    b = box(a[0])
+    n = a[1] if a[1].startswith(b['db_prefix']) else b['db_prefix'] + a[1]
+    pw = ''.join(secrets.choice(string.ascii_letters + string.digits) for _ in range(24))
+    op('db.create', user=a[0], db=n)
+    op('dbuser.create', user=a[0], dbuser=n, password=pw)
+    op('db.grant', user=a[0], dbuser=n, db=n)
+    print('host: 127.0.0.1\nport: 3306\ndatabase: %s\nusername: %s\npassword: %s   (shown only once)' % (n, n, pw))
+
+
+def c_import(a):
+    b = box(a[0]); n, f = a[1], a[2]
+    if not re.match(r'^[a-z0-9_]{1,64}$', n) or not n.startswith(b['db_prefix']):
+        die('database must start with ' + b['db_prefix'])
+    if not f.endswith(('.sql', '.sql.gz')) or not os.path.isfile(f):
+        die('need a .sql or .sql.gz file on the server')
+    x = secrets.token_hex(16) + ('.sql.gz' if f.endswith('.gz') else '.sql')
+    dst = '/var/lib/onwebs-panel/xfer/' + x
+    fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb') as out, open(f, 'rb') as src:
+        shutil.copyfileobj(src, out, 1024 * 1024)
+    op('db.import', user=a[0], db=n, xfer=x)   # the helper deletes the copy
+    print('imported into ' + n)
+
+
+CMDS = {'list': (c_list, 0), 'info': (c_info, 1), 'shell': (c_shell, 1), 'run': (c_run, 2), 'cron': (c_cron, 2), 'put': (c_put, 2),
+        'restart': (c_restart, 1), 'logs': (c_logs, 1), 'domain': (c_domain, 2), 'node': (c_node, 4), 'ssl': (c_ssl, 2), 'php': (c_php, 3),
+        'db': (c_db, 2), 'import': (c_import, 3)}
+
+if __name__ == '__main__':
+    if len(sys.argv) < 2 or sys.argv[1] not in CMDS or len(sys.argv) - 2 < CMDS[sys.argv[1]][1]:
+        print(__doc__)
+        sys.exit(2)
+    if os.geteuid() != 0:
+        die('run it with sudo')
+    sys.exit(CMDS[sys.argv[1]][0](sys.argv[2:]) or 0)

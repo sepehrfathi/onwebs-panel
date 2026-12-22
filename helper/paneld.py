@@ -3,7 +3,7 @@
 # Listens on a systemd-provided unix socket. Only the panel's uid (and root, for CLI tests) may connect.
 # One JSON request per connection: {"op": "...", "args": {...}, "actor": "..."} -> {"ok": true, "data": ...} | {"ok": false, "error": "..."}
 # Every op is in OPS (allowlist); every argument is validated; every call is written to the audit log (secrets redacted).
-import base64, datetime, fcntl, grp, hashlib, json, os, pwd, re, secrets, shutil, socket, stat, struct, subprocess, sys, tarfile, threading, time, zipfile
+import base64, datetime, fcntl, glob, grp, hashlib, json, os, pwd, re, secrets, shutil, socket, stat, struct, subprocess, sys, tarfile, threading, time, zipfile
 
 ETC = '/etc/onwebs-panel'
 REG = ETC + '/accounts.json'
@@ -16,6 +16,9 @@ VOLDIR = '/var/lib/volumes'
 BACKUPS = '/var/backups/onwebs'
 SUSP_DIR = ETC + '/suspended'
 PANEL_USER = 'onwebs-panel'
+BOXD = '/etc/onwebs-box'
+BOX_SANDBOX = '/usr/local/lib/onwebs-panel/box-sandbox.conf'
+OW_BOX = '/usr/local/sbin/ow-box'
 PHP_VERSIONS = ('8.3', '7.4')
 MAX_REQ = 4 * 1024 * 1024
 MAX_EDIT = 2 * 1024 * 1024
@@ -498,10 +501,16 @@ def du_bg(user, path):
     return DU_CACHE.get(user, (0, None))[1]
 
 
+def apache_conf(domain):
+    """Apache vhost file of a domain: in the container's own folder for boxes, else in the shared Apache."""
+    b = glob.glob('%s/*/sites/%s.conf' % (BOXD, domain))
+    return b[0] if b else '/etc/apache2/sites-available/%s.conf' % domain
+
+
 def php_socket(domain):
-    f = '/etc/apache2/sites-available/%s.conf' % domain
+    f = apache_conf(domain)
     try:
-        m = re.search(r'proxy:unix:(/run/php/php(\d\.\d)-fpm-[a-z0-9-]+\.sock)', open(f).read())
+        m = re.search(r'proxy:unix:(/run/(?:php|ow-box-[a-z0-9]+)/php(\d\.\d)[a-z0-9-]*\.sock)', open(f).read())
         return (m.group(1), m.group(2)) if m else (None, None)
     except OSError:
         return (None, None)
@@ -572,6 +581,12 @@ def acct_view(u, a):
         doms.append(x)
     v['domains'] = doms
     v['plan_info'] = plan_of(a)
+    if a.get('box'):
+        v['box_state'] = {'units': {x: unit_state(x) for x in box_units(u)}, 'port': a['web_port'], 'db_used': box_db_sizes().get(u, 0),
+                          'db_locked': bool(a.get('db_locked'))}
+        v['disk_files'] = v['disk_used']
+        if v['disk_total']:
+            v['disk_used'] = (v['disk_used'] or 0) + v['box_state']['db_used']   # the cap covers files + databases
     return v
 
 
@@ -676,6 +691,8 @@ def find_pool(user, ver):
 
 
 def ensure_pool(user, ver):
+    if reg()['accounts'].get(user, {}).get('box'):
+        return box_php(user, ver), False
     sock = find_pool(user, ver)
     if sock:
         return sock, False
@@ -703,6 +720,8 @@ def reload_web(nginx=True, apache=True):
 
 
 def write_apache(user, domain, docroot, sock):
+    if reg()['accounts'].get(user, {}).get('box'):
+        return box_site(user, domain, docroot, sock)
     path = '/etc/apache2/sites-available/%s.conf' % domain
     write_cfg(path, APACHE_TMPL.format(domain=domain, user=user, docroot=docroot, sock=sock))
     run(['a2ensite', '-q', domain])
@@ -743,6 +762,9 @@ def op_acct_create(args, actor):
     ver = s(args, 'php', None)
     if ver not in PHP_VERSIONS:
         raise Bad('invalid php')
+    is_box = args.get('box') is True
+    if is_box and not plan:
+        raise Bad('a container needs a plan')
     if u in reg()['accounts']:
         raise Bad('account exists')
     try:
@@ -786,26 +808,44 @@ def op_acct_create(args, actor):
             f.write(WELCOME.format(domain=d))
         run(['chown', '-R', '%s:%s' % (u, u), home])
         os.chmod(home, 0o750); os.chmod(home + '/tmp', 0o700)
-        run(['usermod', '-aG', u, 'www-data'])
-        sock, _ = ensure_pool(u, ver); done.append('pool')
-        write_apache(u, d, 'public_html', sock); done.append('apache')
+        port = None
+        if is_box:   # own Apache + PHP master inside the sandbox; the shared www-data never gets access to its files
+            port = box_free_port(); done.append('box')
+            box_setup(u, port, plans()[plan]['ram_mb'])
+            box_site(u, d, 'public_html', box_php(u, ver, plans()[plan]['ram_mb']))
+        else:
+            run(['usermod', '-aG', u, 'www-data'])
+            sock, _ = ensure_pool(u, ver); done.append('pool')
+            write_apache(u, d, 'public_html', sock); done.append('apache')
         a = {'label': label, 'volume': img, 'system': False, 'suspended': False, 'created': now(),
              'nginx': ['site-' + u], 'db_prefix': u + '_', 'mail_domains': [d],
              'domains': [{'name': d, 'type': 'php', 'docroot': 'public_html'}]}
         if plan:
             a['plan'] = plan
-        write_cfg('/etc/nginx/sites-available/site-' + u, NGINX_TMPL.format(slug=u, user=u, names=nginx_names(a)))
+        ntxt = NGINX_TMPL.format(slug=u, user=u, names=nginx_names(a))
+        if is_box:
+            a.update(box=True, web_port=port)
+            ntxt = ntxt.replace('proxy_pass http://127.0.0.1:8080;', 'proxy_pass http://127.0.0.1:%d;' % port)
+        write_cfg('/etc/nginx/sites-available/site-' + u, ntxt)
         os.symlink('/etc/nginx/sites-available/site-' + u, '/etc/nginx/sites-enabled/site-' + u); done.append('nginx')
-        reload_fpm(ver)
-        reload_web()
-        r = reg(); r['accounts'][u] = a; save_reg(r)
+        if not is_box:
+            reload_fpm(ver)
+        reload_web(apache=not is_box)
+        r = reg(); r['accounts'][u] = a; save_reg(r); done.append('reg')
         apply_limits(u, a)
+        if is_box:
+            box_fw_sync()
+            box_start(u)
         return acct_view(u, a)
     except Exception:
         # best-effort rollback of a half-made account
         for step in reversed(done):
             try:
-                if step == 'nginx':
+                if step == 'reg':
+                    r = reg(); r['accounts'].pop(u, None); save_reg(r)
+                elif step == 'box':
+                    box_remove(u)
+                elif step == 'nginx':
                     os.unlink('/etc/nginx/sites-enabled/site-' + u)
                 elif step == 'apache':
                     run(['a2dissite', '-q', d], check=False)
@@ -869,11 +909,16 @@ def op_domain_add(args, actor):
     txt2 = re.sub(r'server_name\s+[^;]+;', 'server_name ' + nginx_names({'domains': [x for x in a['domains'] if x.get('type') != 'node']}) + ';', txt)
     write_cfg(nf, txt2)
     try:
-        reload_web()
+        reload_web(apache=not a.get('box'))
+        if a.get('box'):
+            box_reload(u)
     except Bad:
         write_cfg(nf, txt)
-        run(['a2dissite', '-q', d], check=False)
-        reload_web()
+        if a.get('box'):
+            os.unlink(apache_conf(d))
+        else:
+            run(['a2dissite', '-q', d], check=False)
+        reload_web(apache=not a.get('box'))
         raise
     r = reg(); r['accounts'][u] = a; save_reg(r)
     return True
@@ -911,14 +956,18 @@ def op_php_set(args, actor):
     ver = s(args, 'php', None)
     if ver not in PHP_VERSIONS:
         raise Bad('invalid php')
-    f = '/etc/apache2/sites-available/%s.conf' % d
+    f = apache_conf(d)
     txt = open(f).read()
     sock, newpool = ensure_pool(u, ver)
     if newpool:
         reload_fpm(ver)
-    txt2, n = re.subn(r'proxy:unix:/run/php/php\d\.\d-fpm-[a-z0-9-]+\.sock', 'proxy:unix:' + sock, txt)
+    txt2, n = re.subn(r'proxy:unix:/run/(?:php|ow-box-[a-z0-9]+)/php\d\.\d[a-z0-9-]*\.sock', 'proxy:unix:' + sock, txt)
     if n == 0:
         raise Bad('vhost has no PHP handler')
+    if a.get('box'):
+        box_write(f, txt2, u)
+        box_reload(u)
+        return ver
     write_cfg(f, txt2)
     try:
         reload_web(nginx=False)
@@ -961,6 +1010,11 @@ def op_acct_suspend(args, actor):
     for d in a['domains']:
         if d.get('unit'):
             run(['systemctl', 'stop', d['unit']], check=False)
+    if a.get('box'):
+        run(['systemctl', 'disable', '--now'] + box_units(u), check=False)
+        run(['systemctl', 'kill', '--signal=SIGKILL', slice_name(u)], check=False)   # shells, cron jobs, npm runs
+        if os.path.exists(box_cron_file(u)):
+            os.unlink(box_cron_file(u))
     ct = '/var/spool/cron/crontabs/' + u
     if os.path.exists(ct):
         os.replace(ct, os.path.join(SUSP_DIR, 'crontab-' + u))
@@ -986,6 +1040,9 @@ def op_acct_unsuspend(args, actor):
     for d in a['domains']:
         if d.get('unit'):
             run(['systemctl', 'start', d['unit']], check=False)
+    if a.get('box'):
+        run(['systemctl', 'enable', '--now'] + box_units(u), check=False)
+        box_cron_write(u)
     saved = os.path.join(SUSP_DIR, 'crontab-' + u)
     if os.path.exists(saved):
         os.replace(saved, '/var/spool/cron/crontabs/' + u)
@@ -1020,6 +1077,8 @@ def op_acct_delete(args, actor):
             for p in ('/etc/systemd/system/%s.service' % d['unit'], d.get('envfile')):
                 if p and os.path.exists(p):
                     backup_cfg(p); os.unlink(p)
+    if a.get('box'):
+        box_remove(u)
     sl = '/etc/systemd/system/' + slice_name(u)
     if os.path.exists(sl):
         backup_cfg(sl); os.unlink(sl)
@@ -1051,6 +1110,8 @@ def op_acct_delete(args, actor):
         if n.startswith(pre) and RE_DBNAME.match(n):
             mysql("DROP USER '%s'@'%s';" % (n, h))
     r = reg(); r['accounts'].pop(u, None); save_reg(r)
+    if a.get('box'):
+        box_fw_sync()
     vol = a.get('volume')
 
     def finish():
@@ -1195,7 +1256,8 @@ def op_dbuser_create(args, actor):
     u, a = acct(args)
     n = dbuser_name(args, a)
     pw = sqlstr(s(args, 'password'))
-    mysql(''.join("CREATE USER '%s'@'%s' IDENTIFIED BY %s;" % (n, h, pw) for h in DB_HOSTS))
+    cap = ' WITH MAX_USER_CONNECTIONS 20' if a.get('box') else ''   # one container cannot use up the shared MariaDB
+    mysql(''.join("CREATE USER '%s'@'%s' IDENTIFIED BY %s%s;" % (n, h, pw, cap) for h in DB_HOSTS))
     return True
 
 
@@ -1225,6 +1287,8 @@ def op_db_grant(args, actor):
     hosts = mysql("SELECT host FROM mysql.user WHERE user='%s';" % n).split()
     if not hosts:
         raise Bad('no such user')
+    if a.get('db_locked'):
+        raise Bad('container is full: free some space first')
     mysql(''.join("GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%s';" % (d, n, h) for h in hosts if h in DB_HOSTS))
     return True
 
@@ -1257,8 +1321,14 @@ def op_db_import(args, actor):
     """Import runs as a throwaway MariaDB user that can only touch this one database (never as root)."""
     u, a = acct(args)
     d = db_name(args, a)
+    if a.get('db_locked'):
+        raise Bad('container is full: free some space first')
     src = xfer_path(args.get('xfer'))
     fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
+    # The SQL file is untrusted: the client's "\\!" would run a shell command. --sandbox refuses it, and the client runs as the
+    # account's own user (not root) in case it ever got through.
+    pw = pwd.getpwnam(u)
+    drop = ['setpriv', '--reuid', str(pw.pw_uid), '--regid', str(pw.pw_gid), '--clear-groups', '--no-new-privs', '--']
     tmpu = 'imp_' + secrets.token_hex(6)
     tmpp = secrets.token_urlsafe(24).replace('-', 'a').replace('_', 'b')
     cnf = None
@@ -1266,10 +1336,10 @@ def op_db_import(args, actor):
         mysql("CREATE USER '%s'@'localhost' IDENTIFIED BY '%s'; GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'localhost';" % (tmpu, tmpp, d, tmpu))
         cnf = os.path.join('/run', 'onwebs-paneld-%s.cnf' % secrets.token_hex(8))
         cfd = os.open(cnf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        os.write(cfd, ('[client]\nuser=%s\npassword=%s\n' % (tmpu, tmpp)).encode()); os.close(cfd)
+        os.write(cfd, ('[client]\nuser=%s\npassword=%s\n' % (tmpu, tmpp)).encode()); os.fchown(cfd, pw.pw_uid, pw.pw_gid); os.close(cfd)
         with os.fdopen(fd, 'rb') as f:
             head = f.read(2); f.seek(0)
-            cli = ['mariadb', '--defaults-extra-file=' + cnf, '--default-character-set=utf8mb4', d]
+            cli = drop + ['mariadb', '--defaults-file=' + cnf, '--sandbox', '--default-character-set=utf8mb4', d]
             if head == b'\x1f\x8b':
                 gz = subprocess.Popen(['gzip', '-dc'], stdin=f, stdout=subprocess.PIPE)
                 p = subprocess.run(cli, stdin=gz.stdout, capture_output=True, timeout=3600)
@@ -1384,6 +1454,8 @@ def op_cron_get(args, actor):
     u, a = acct(args)
     if a.get('system'):
         raise Bad('system account crons live in /etc/cron.d')
+    if a.get('box'):
+        return [j['when'] + ' ' + j['cmd'] for j in box_cron_jobs(u)]
     txt = as_user(u, _cron_get)
     jobs = []
     for l in txt.splitlines():
@@ -1414,6 +1486,15 @@ def op_cron_set(args, actor):
         elif len(parts) < 6 or not all(CRON_FIELD.match(x) for x in parts[:5]):
             raise Bad('invalid schedule: ' + j[:60])
         lines.append(j)
+    if a.get('box'):
+        out = []
+        for j in jobs:
+            k = 1 if j.split()[0] in CRON_AT else 5
+            x = j.strip().split(None, k)
+            out.append({'when': ' '.join(x[:k]), 'cmd': x[k]})
+        box_write(box_dir(u) + '/cron.json', json.dumps(out, ensure_ascii=False, indent=1), None)
+        box_cron_write(u)
+        return len(jobs)
     as_user(u, _cron_set, '\n'.join(lines) + '\n')
     return len(jobs)
 
@@ -1438,12 +1519,19 @@ def log_files(u, a):
             for m in re.finditer(r'(access|error)_log\s+(/var/log/nginx/[A-Za-z0-9._-]+\.log)', open(saved).read()):
                 out['nginx-%s-%s' % (nf, m.group(1))] = m.group(2)
     logs = '/home/%s/logs' % u
-    if os.path.isdir(logs):
+    if os.path.isdir(logs) and not os.path.islink(logs):
         for f in sorted(os.listdir(logs))[:50]:
             p = os.path.join(logs, f)
             if f.endswith('.log') and os.path.isfile(p) and not os.path.islink(p):
                 out['site-' + f] = p
     return out
+
+
+def _log_tail(home, rel, n):
+    with open(confine(home, rel), 'rb') as f:
+        f.seek(0, 2); size = f.tell()
+        f.seek(max(0, size - 256 * 1024))
+        return f.read().decode('utf-8', 'replace').splitlines()[-n:]
 
 
 def op_logs_list(args, actor):
@@ -1459,6 +1547,8 @@ def op_logs_read(args, actor):
         raise Bad('unknown log')
     n = i(args, 'lines', 10, 1000)
     p = files[k]
+    if p.startswith('/home/') and not a.get('system'):
+        return as_user(u, _log_tail, os.path.relpath(p, '/home/' + u), n)
     fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW)
     with os.fdopen(fd, 'rb') as f:
         f.seek(0, 2); size = f.tell()
@@ -1569,7 +1659,6 @@ def op_audit_tail(args, actor):
 # v1.1 — usage metrics & visits, forecasts, hosting plans, Node apps, caches, terminal tickets
 # =====================================================================================================
 import sqlite3
-import glob
 
 MDIR = '/var/lib/onwebs-panel-metrics'
 MDB = MDIR + '/metrics.db'
@@ -1645,6 +1734,9 @@ def tracked_units():
         for d in a['domains']:
             if d.get('unit') and d['unit'] not in units:
                 units.append(d['unit'])
+    for u, a in reg()['accounts'].items():
+        if a.get('box') and not a.get('suspended'):
+            units += box_units(u)
     return units
 
 
@@ -1781,6 +1873,11 @@ def collect():
     if disk_due:
         st_set(c, 'disk_seen', 1)
     st_set(c, 'prev', cur)
+    if ts % 300 == 0:
+        try:
+            box_quota_check()
+        except Exception as e:
+            st_set(c, 'box_err', '%s: %s' % (type(e).__name__, e))
     try:
         net_sample(c, ts)
     except Exception as e:
@@ -2323,6 +2420,8 @@ def apply_limits(u, a):
     lim = ''
     if p:
         lim = 'MemoryMax=%dM\nMemoryHigh=%dM\nCPUQuota=%d%%\nTasksMax=%d\n' % (p['ram_mb'], int(p['ram_mb'] * .9), p['cpu_pct'], 64 + p['ram_mb'] // 8)
+        if a.get('box'):   # web, PHP, apps, cron and shells all live in this slice; own sites of the company win when the server is busy
+            lim = lim.replace('TasksMax=%d' % (64 + p['ram_mb'] // 8), 'TasksMax=400') + 'MemorySwapMax=%dM\nCPUWeight=50\nIOWeight=50\n' % (p['ram_mb'] // 2)
     path = '/etc/systemd/system/' + slice_name(u)
     txt = SLICE_TMPL.format(user=u, plan=(p or {}).get('slug', '-'), limits=lim)
     if not os.path.exists(path) or open(path).read() != txt:
@@ -2330,7 +2429,9 @@ def apply_limits(u, a):
         run(['systemctl', 'daemon-reload'])
         if lim:
             run(['systemctl', 'set-property', '--runtime', slice_name(u)] + [x for x in lim.split('\n') if x], check=False)
-    if p and not a.get('system'):
+    if p and a.get('box'):
+        box_php_size(u, p['ram_mb'])
+    elif p and not a.get('system'):
         children = max(4, min(40, p['ram_mb'] // 64))
         for ver in PHP_VERSIONS:
             f = '/etc/php/%s/fpm/pool.d/%s.conf' % (ver, u)
@@ -2345,6 +2446,8 @@ def apply_limits(u, a):
 def op_acct_set_plan(args, actor):
     u, a = acct(args)
     slug = args.get('plan') or ''
+    if a.get('box') and not slug:
+        raise Bad('a container needs a plan')
     if slug:
         s(args, 'plan', RE_SLUG)
         if slug not in plans():
@@ -2576,6 +2679,8 @@ def write_app_unit(u, x):
     exe = ('%s/bin/npm start' % node) if entry == 'npm start' else ('%s/bin/node -r %s %s' % (node, LISTEN_PORT_CJS, entry))
     txt = APP_UNIT.format(domain=x['name'], user=u, slice=slice_name(u), dir=x['dir'], envfile=x['envfile'], node=node, exec=exe,
                           mem=x.get('mem_mb', 512), slug=x['slug'])
+    if reg()['accounts'].get(u, {}).get('box'):
+        txt = box_app_unit(u, x, txt)
     write_cfg('/etc/systemd/system/%s.service' % x['unit'], txt)
     run(['systemctl', 'daemon-reload'])
 
@@ -2612,7 +2717,7 @@ def op_app_get(args, actor):
     u, a = acct(args)
     x = app_entry(a, s(args, 'domain', RE_DOMAIN))
     env, log, pr = app_files(u, x)
-    return {'env': read_env(env) if env else None, 'log': tail_file(log, i(args, 'lines', 20, 1000) if 'lines' in args else 200) if log else
+    return {'env': read_env(env) if env else None, 'log': tail_file(log, i(args, 'lines', 20, 1000) if 'lines' in args else 200) if log and not os.path.islink(os.path.dirname(log)) else
             run(['journalctl', '-u', x['unit'], '-n', '200', '--no-pager', '-o', 'short-iso'], check=False).stdout.decode('utf-8', 'replace').splitlines()}
 
 
@@ -2679,6 +2784,8 @@ def op_app_create(args, actor):
     r['accounts'][u]['nginx'].append(nf)
     r['accounts'][u].setdefault('mail_domains', []).append(d)
     save_reg(r)
+    if a.get('box'):
+        box_fw_sync()
     return x
 
 
@@ -2768,6 +2875,9 @@ def op_app_npm(args, actor):
         raise Bad('package.json not found in the app folder')
     argv = {'install': ['install', '--no-audit', '--no-fund'], 'ci': ['ci', '--no-audit', '--no-fund'],
             'build': ['run', 'build'], 'prune': ['prune', '--omit=dev']}[cmd]
+    if a.get('box'):
+        p = run([OW_BOX, 'run', u, '--dir', os.path.relpath(wd, pw.pw_dir), '--max', '900', '--node', node, '--', node + '/bin/npm'] + argv, check=False, timeout=960, input=b'')
+        return {'code': p.returncode, 'out': (p.stdout + p.stderr).decode('utf-8', 'replace').splitlines()[-120:]}
     sl = slice_name(u)
     full = ['systemd-run', '--quiet', '--wait', '--pipe', '--collect', '--slice=' + sl, '-p', 'User=' + u, '-p', 'Group=' + u,
             '-p', 'WorkingDirectory=' + wd, '-p', 'NoNewPrivileges=true', '-p', 'RuntimeMaxSec=900',
@@ -2888,6 +2998,9 @@ def op_cache_opcache(args, actor):
         raise Bad('no site of this account uses that PHP version')
     if time.time() - OPCACHE_LAST.get(ver, 0) < 60:
         raise Bad('just cleared, try again in a minute')
+    if a.get('box'):
+        run(['systemctl', 'restart', box_php_unit(u, ver)])
+        return True
     OPCACHE_LAST[ver] = time.time()
     reload_fpm(ver)
     return True
@@ -2922,7 +3035,7 @@ def op_term_ticket(args, actor):
 def term_scopes(u, who='c'):
     """Running terminal scopes of an account; who='c' = opened by the client, 'o' = by the owner, '' = all."""
     pat = 'onwebs-term-%s-%s*' % (u, who) if u else 'onwebs-term-*'
-    p = run(['systemctl', 'list-units', '--type=scope', '--state=running', '--plain', '--no-legend', pat], check=False)
+    p = run(['systemctl', 'list-units', '--type=scope,service', '--state=running', '--plain', '--no-legend', pat], check=False)
     return [ln.split()[0] for ln in p.stdout.decode().splitlines() if ln.strip()]
 
 
@@ -3144,10 +3257,15 @@ def op_domain_trash(args, actor):
                 t2 = re.sub(r'server_name\s+([^;]+);', strip, txt)
                 write_cfg(real, t2)
                 changes.append({'kind': 'nginx_names', 'real': real, 'anchors': anchors, 'names': sorted(n for n in rm if n in names)})
-        if os.path.exists('/etc/apache2/sites-enabled/%s.conf' % d):
+        if a.get('box'):
+            if os.path.exists(box_dir(u) + '/sites/%s.conf' % d):
+                os.replace(box_dir(u) + '/sites/%s.conf' % d, box_dir(u) + '/sites-off/%s.conf' % d)
+                changes.append({'kind': 'apache'})
+                box_reload(u)
+        elif os.path.exists('/etc/apache2/sites-enabled/%s.conf' % d):
             run(['a2dissite', '-q', d])
             changes.append({'kind': 'apache'})
-        reload_web()
+        reload_web(apache=not a.get('box'))
     except Exception:
         _domain_undo(changes)
         raise
@@ -3201,8 +3319,12 @@ def op_domain_restore(args, actor):
             raise Bad('domain already belongs to an account')
     _domain_undo(it['changes'])
     if any(ch['kind'] == 'apache' for ch in it['changes']):
-        run(['a2ensite', '-q', d], check=False)
-    reload_web()
+        if a.get('box'):
+            os.replace(box_dir(u) + '/sites-off/%s.conf' % d, box_dir(u) + '/sites/%s.conf' % d)
+            box_reload(u)
+        else:
+            run(['a2ensite', '-q', d], check=False)
+    reload_web(apache=not a.get('box'))
     x = it['domain']
     if x.get('unit'):
         run(['systemctl', 'enable', '--now', x['unit']], check=False)
@@ -3229,6 +3351,8 @@ def op_domain_purge(args, actor):
         if ch['kind'] == 'nginx_off' and ch['file'].startswith('app-'):
             if os.path.exists(ch['real']):
                 backup_cfg(ch['real']); os.unlink(ch['real'])
+    if a.get('box') and os.path.exists(box_dir(u) + '/sites-off/%s.conf' % d):
+        os.unlink(box_dir(u) + '/sites-off/%s.conf' % d)
     ap = '/etc/apache2/sites-available/%s.conf' % d
     if os.path.exists(ap) and not os.path.exists('/etc/apache2/sites-enabled/%s.conf' % d):
         backup_cfg(ap); os.unlink(ap)
@@ -3460,6 +3584,407 @@ def op_url_list(args, actor):
     return out
 
 
+# =====================================================================================================
+# v1.7 — isolated containers ("boxes") for reselling
+# A box is an account whose web server (Apache), PHP master, Node apps, cron jobs and shells all run as its own user in one
+# systemd slice (hard RAM/CPU/process caps), each in the sandbox of box-sandbox.conf: private /tmp, /dev, IPC and user namespace,
+# read-only system, no other home folder, no other process visible. Nothing is shared with other customers except nginx (front
+# proxy) and MariaDB (own databases/users, connection cap). An nftables rule set limits what a box may reach on this server.
+# =====================================================================================================
+BOX_WEB = """# OnWebs panel: container {user} — web server. Generated; edit from the panel.
+[Unit]
+Description=OnWebs container {user}: web server
+After=network-online.target onwebs-box-fw.service
+Requires=onwebs-box-fw.service
+RequiresMountsFor=/home/{user}
+StartLimitIntervalSec=300
+StartLimitBurst=20
+
+[Service]
+Type=simple
+{sandbox}RuntimeDirectory=ow-box-{user}
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0022
+{extra}Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+"""
+
+BOX_APACHE = """# container {user}: its own Apache, run as {user}. Generated.
+ServerRoot /etc/apache2
+ServerName {user}.box.internal
+PidFile /run/ow-box-{user}/web.pid
+Mutex file:/run/ow-box-{user} default
+Listen 127.0.0.1:{port}
+IncludeOptional mods-enabled/*.load
+ServerLimit 4
+StartServers 1
+MinSpareThreads 10
+MaxSpareThreads 50
+ThreadsPerChild 25
+MaxRequestWorkers 100
+MaxConnectionsPerChild 5000
+Timeout 300
+KeepAlive On
+KeepAliveTimeout 5
+TypesConfig /etc/mime.types
+AddType application/x-httpd-php-source .phps
+AddOutputFilterByType DEFLATE text/html text/plain text/css text/xml application/javascript application/json image/svg+xml
+DirectoryIndex index.php index.html
+ServerTokens Prod
+ServerSignature Off
+TraceEnable Off
+RemoteIPHeader X-Forwarded-For
+RemoteIPInternalProxy 127.0.0.1 ::1
+SetEnvIf X-Forwarded-Proto "^https$" HTTPS=on
+LogLevel warn
+ErrorLog /home/{user}/logs/web.error.log
+<Directory />
+    Options SymLinksIfOwnerMatch
+    AllowOverride None
+    Require all denied
+</Directory>
+<FilesMatch "^\\.(env|git|ht|user\\.ini)">
+    Require all denied
+</FilesMatch>
+<VirtualHost 127.0.0.1:{port}>
+    ServerName default.box.internal
+    <Location />
+        Require all denied
+    </Location>
+</VirtualHost>
+IncludeOptional {dir}/sites/*.conf
+"""
+
+BOX_SITE = """# {domain} — container {user}
+<VirtualHost 127.0.0.1:{port}>
+    ServerName {domain}
+    ServerAlias www.{domain}
+    DocumentRoot /home/{user}/{docroot}
+    <Directory /home/{user}>
+        Options -Indexes +FollowSymLinks
+        AllowOverride All
+        Require all granted
+    </Directory>
+    <FilesMatch "\\.php$">
+        <If "-f %{{REQUEST_FILENAME}}">
+            SetHandler "proxy:unix:{sock}|fcgi://localhost"
+        </If>
+    </FilesMatch>
+    ErrorLog /home/{user}/logs/{domain}.error.log
+</VirtualHost>
+"""
+
+BOX_FPM = """; container {user}: its own PHP {ver} master, run as {user}. Generated.
+[global]
+error_log = /home/{user}/logs/php-fpm.log
+process_control_timeout = 10s
+daemonize = no
+[{user}]
+listen = /run/ow-box-{user}/php{ver}.sock
+listen.mode = 0600
+pm = ondemand
+pm.max_children = {children}
+pm.process_idle_timeout = 20s
+pm.max_requests = 500
+request_terminate_timeout = 300
+catch_workers_output = yes
+php_admin_value[error_log] = /home/{user}/logs/php.error.log
+php_admin_flag[log_errors] = on
+php_admin_value[upload_max_filesize] = 64M
+php_admin_value[post_max_size] = 64M
+php_admin_value[memory_limit] = {mem}M
+php_admin_value[max_execution_time] = 120
+php_admin_value[date.timezone] = Asia/Tehran
+php_admin_value[session.save_path] = /home/{user}/tmp/php-sessions
+php_admin_value[upload_tmp_dir] = /home/{user}/tmp
+php_admin_value[sys_temp_dir] = /home/{user}/tmp
+php_admin_value[disable_functions] = exec,passthru,shell_exec,system,proc_open,popen,show_source
+php_admin_value[expose_php] = Off
+"""
+
+BOX_LOGROTATE = """/home/{user}/logs/*.log {{
+    su {user} {user}
+    size 10M
+    rotate 2
+    compress
+    missingok
+    notifempty
+    copytruncate
+}}
+"""
+
+
+def box_dir(u):
+    return BOXD + '/' + u
+
+
+def box_write(path, text, u):
+    """Config file readable by the box's own user (it reads it from inside the sandbox) but never writable by it. u=None: root only."""
+    write_cfg(path, text, 0o640 if u else 0o600)
+    os.chown(path, 0, grp.getgrnam(u).gr_gid if u else 0)
+
+
+def box_php_unit(u, ver):
+    return 'ow-box-%s-php%s' % (u, ver)
+
+
+def box_units(u):
+    return ['ow-box-%s-web' % u] + [box_php_unit(u, v) for v in PHP_VERSIONS if os.path.exists('%s/php%s.conf' % (box_dir(u), v))]
+
+
+def box_cron_file(u):
+    return '/etc/cron.d/onwebs-box-' + u
+
+
+def box_sandbox(u, skip=()):
+    out = ''
+    for l in open(BOX_SANDBOX):
+        l = l.strip()
+        if l and not l.startswith('#') and l.split('=', 1)[0] not in skip:
+            out += l.replace('{user}', u) + '\n'
+    return out
+
+
+def box_free_port():
+    taken = used_ports() | {int(a['web_port']) for a in reg()['accounts'].values() if a.get('web_port')}
+    for pt in range(4100, 4400):
+        if pt not in taken:
+            return pt
+    raise Bad('no free port')
+
+
+def box_setup(u, port, ram):
+    d = box_dir(u)
+    os.makedirs(BOXD, exist_ok=True)
+    os.chmod(BOXD, 0o755)
+    for x in (d, d + '/sites', d + '/sites-off'):
+        os.makedirs(x, exist_ok=True)
+        os.chmod(x, 0o750)
+        os.chown(x, 0, grp.getgrnam(u).gr_gid)
+    box_write(d + '/apache.conf', BOX_APACHE.format(user=u, port=port, dir=d), u)
+    write_cfg('/etc/systemd/system/ow-box-%s-web.service' % u, BOX_WEB.format(user=u, sandbox=box_sandbox(u),
+              extra='ExecStart=/usr/sbin/apache2 -f %s/apache.conf -DFOREGROUND\nExecReload=/bin/kill -USR1 $MAINPID\n' % d))
+    write_cfg('/etc/logrotate.d/onwebs-box-' + u, BOX_LOGROTATE.format(user=u))
+    run(['systemctl', 'daemon-reload'])
+
+
+def box_php_children(ram):
+    return max(3, min(40, ram // 64)), max(64, min(256, ram // 2))
+
+
+def box_php(u, ver, ram=None):
+    """Socket of the box's PHP master for this version; creates and starts the master when the version is new to the box."""
+    if ver not in PHP_VERSIONS or not os.path.exists('/usr/sbin/php-fpm' + ver):
+        raise Bad('PHP %s is not installed' % ver)
+    conf_ = '%s/php%s.conf' % (box_dir(u), ver)
+    if not os.path.exists(conf_):
+        ram = ram or limit(reg()['accounts'].get(u, {}), 'ram_mb') or 512
+        n, mem = box_php_children(ram)
+        box_write(conf_, BOX_FPM.format(user=u, ver=ver, children=n, mem=mem), u)
+        unit = box_php_unit(u, ver)
+        write_cfg('/etc/systemd/system/%s.service' % unit, BOX_WEB.format(user=u, sandbox=box_sandbox(u),
+                  extra='ExecStart=/usr/sbin/php-fpm%s --nodaemonize --fpm-config %s -d opcache.memory_consumption=48\n' % (ver, conf_)).replace(': web server', ': PHP ' + ver).replace('— web server', '— PHP ' + ver))
+        run(['systemctl', 'daemon-reload'])
+        if reg()['accounts'].get(u, {}).get('box'):
+            run(['systemctl', 'enable', '--now', unit])
+    return '/run/ow-box-%s/php%s.sock' % (u, ver)
+
+
+def box_php_size(u, ram):
+    n, mem = box_php_children(ram)
+    for ver in PHP_VERSIONS:
+        f = '%s/php%s.conf' % (box_dir(u), ver)
+        if os.path.exists(f):
+            txt = open(f).read()
+            t2 = re.sub(r'^pm\.max_children\s*=.*$', 'pm.max_children = %d' % n, txt, flags=re.M)
+            t2 = re.sub(r'^(php_admin_value\[memory_limit\]) = .*$', r'\1 = %dM' % mem, t2, flags=re.M)
+            if t2 != txt:
+                box_write(f, t2, u)
+                run(['systemctl', 'try-restart', box_php_unit(u, ver)], check=False)
+
+
+def box_site(u, domain, docroot, sock):
+    port = re.search(r'^Listen 127\.0\.0\.1:(\d+)', open(box_dir(u) + '/apache.conf').read(), re.M).group(1)
+    box_write('%s/sites/%s.conf' % (box_dir(u), domain), BOX_SITE.format(user=u, domain=domain, docroot=docroot, sock=sock, port=port), u)
+
+
+def box_reload(u):
+    p = run([OW_BOX, 'run', u, '--', '/usr/sbin/apache2', '-t', '-f', box_dir(u) + '/apache.conf'], check=False, timeout=60)
+    if p.returncode != 0:
+        raise Bad('container web config test failed: ' + p.stderr.decode('utf-8', 'replace').strip()[-300:])
+    run(['systemctl', 'reload-or-restart', 'ow-box-%s-web' % u])
+
+
+def box_start(u):
+    run(['systemctl', 'enable', '--now'] + box_units(u))
+    for _ in range(20):
+        time.sleep(.5)
+        if all(unit_state(x) == 'active' for x in box_units(u)) and all(
+                os.path.exists('/run/ow-box-%s/%s.sock' % (u, x.rsplit('-', 1)[1])) for x in box_units(u)[1:]):
+            return
+    raise Bad('container did not start')
+
+
+def box_remove(u):
+    units = box_units(u)
+    run(['systemctl', 'disable', '--now'] + units, check=False)
+    run(['systemctl', 'kill', '--signal=SIGKILL', slice_name(u)], check=False)
+    for p in ['/etc/systemd/system/%s.service' % x for x in units] + ['/etc/logrotate.d/onwebs-box-' + u, box_cron_file(u)]:
+        if os.path.exists(p):
+            backup_cfg(p); os.unlink(p)
+    if RE_USER.match(u) and os.path.isdir(box_dir(u)):
+        for r_, _, fs in os.walk(box_dir(u)):
+            for f in fs:
+                backup_cfg(os.path.join(r_, f))
+        shutil.rmtree(box_dir(u))
+    shutil.rmtree('/run/ow-box-' + u, ignore_errors=True)
+    run(['systemctl', 'daemon-reload'], check=False)
+
+
+def box_app_unit(u, x, txt):
+    """Same sandbox for a Node app of a box. Output goes to the journal: systemd would open a log file in the customer's folder as root."""
+    head, rest = txt.split('[Service]\n', 1)
+    keep = [l for l in rest.splitlines() if re.match(r'^(Type|WorkingDirectory|EnvironmentFile|Environment|ExecStart|Restart|RestartSec|MemoryMax|\[Install\]|WantedBy)', l)]
+    k = keep.index('[Install]')
+    return head + '[Service]\n' + '\n'.join(keep[:k]) + '\nUMask=0022\n' + box_sandbox(u) + '\n' + '\n'.join(keep[k:]) + '\n'
+
+
+# ---------- box: cron (jobs run through ow-box, inside the sandbox and the slice) ----------
+def box_cron_jobs(u):
+    return load_json(box_dir(u) + '/cron.json', [])
+
+
+def box_cron_write(u):
+    jobs = box_cron_jobs(u)
+    f = box_cron_file(u)
+    if not jobs:
+        if os.path.exists(f):
+            os.unlink(f)
+        return
+    txt = '# container %s — generated by the OnWebs panel; commands are in %s/cron.json\nSHELL=/bin/sh\nPATH=/usr/sbin:/usr/bin:/sbin:/bin\nMAILTO=""\n' % (u, box_dir(u))
+    for n, j in enumerate(jobs):
+        txt += '%s root %s cron %s %d >/dev/null 2>&1\n' % (j['when'], OW_BOX, u, n)
+    write_cfg(f, txt, 0o644)
+
+
+# ---------- box: firewall ----------
+def box_fw_sync():
+    """What boxes may reach on this server: DNS, the public web ports, MariaDB, mail submission with login, and their own ports.
+    Everything else on localhost (other sites' apps, admin tools) is refused, and so is direct outgoing port 25 (spam)."""
+    rows, uids = [], []
+    for u, a in reg()['accounts'].items():
+        if not a.get('box'):
+            continue
+        uid = pwd.getpwnam(u).pw_uid
+        uids.append(str(uid))
+        own = {str(a['web_port'])} | {str(d['port']) for d in a['domains'] if d.get('port')}
+        rows.append('        meta skuid %d tcp dport { %s } accept' % (uid, ', '.join(sorted(own))))
+    txt = '#!/usr/sbin/nft -f\n# generated by the OnWebs panel (paneld box_fw_sync)\ntable inet onwebs_box\ndelete table inet onwebs_box\ntable inet onwebs_box {\n'
+    if uids:
+        txt += ('    chain out {\n        type filter hook output priority -10; policy accept;\n        meta skuid { %s } jump box\n    }\n'
+                '    chain box {\n        ct state established,related accept\n        oifname "lo" jump local\n'
+                '        tcp dport 25 reject\n    }\n'
+                '    chain local {\n        udp dport 53 accept\n        tcp dport { 53, 80, 443, 465, 587, 993, 3306 } accept\n%s\n        reject\n    }\n') % (', '.join(uids), '\n'.join(rows))
+    txt += '}\n'
+    write_cfg(BOXD + '/firewall.nft', txt, 0o600)
+    run(['nft', '-c', '-f', BOXD + '/firewall.nft'])
+    run(['systemctl', 'enable', 'onwebs-box-fw.service'], check=False)
+    run(['systemctl', 'reload-or-restart', 'onwebs-box-fw.service'])
+
+
+# ---------- box: one space cap for files + databases ----------
+def box_db_sizes():
+    c = getattr(box_db_sizes, 'c', None)
+    if c and time.time() - c[0] < 60:
+        return c[1]
+    out = {}
+    pre = {a['db_prefix']: u for u, a in reg()['accounts'].items() if a.get('box')}
+    if pre:
+        for l in mysql("SELECT table_schema, SUM(data_length+index_length) FROM information_schema.tables WHERE table_type='BASE TABLE' GROUP BY 1;").splitlines():
+            n, z = l.split('\t')
+            for p_, u in pre.items():
+                if n.startswith(p_):
+                    out[u] = out.get(u, 0) + int(float(z)) if z != 'NULL' else out.get(u, 0)
+    box_db_sizes.c = (time.time(), out)
+    return out
+
+
+def box_quota_check():
+    """Every 5 minutes: files + databases over the container's cap -> its databases become read/delete-only until there is room again."""
+    sizes = box_db_sizes()
+    for u, a in reg()['accounts'].items():
+        home = '/home/' + u
+        if not a.get('box') or not os.path.ismount(home):
+            continue
+        st = os.statvfs(home)
+        cap = st.f_blocks * st.f_frsize
+        files = (st.f_blocks - st.f_bfree) * st.f_frsize
+        db = sizes.get(u, 0)
+        over = db > 100 * 1048576 and files + db > cap
+        if a.get('db_locked') and (db <= 100 * 1048576 or files + db < cap * .97):
+            box_db_lock(u, a, False)
+        elif over and not a.get('db_locked'):
+            box_db_lock(u, a, True)
+
+
+def box_db_lock(u, a, on):
+    # the collector is a separate process: ask the helper so that the registry has one writer
+    sk = socket.socket(socket.AF_UNIX)
+    sk.connect('/run/onwebs-panel/helper.sock')
+    sk.sendall(json.dumps({'op': 'box.db_lock', 'args': {'user': u, 'on': on}, 'actor': 'quota'}).encode() + b'\n')
+    sk.recv(65536)
+    sk.close()
+
+
+def op_box_db_lock(args, actor):
+    if actor not in ('quota', 'root-cli') and not actor.startswith('cli:'):
+        raise Bad('unknown op')
+    u, a = acct(args)
+    if not a.get('box'):
+        raise Bad('not a container')
+    on = args.get('on') is True
+    for l in mysql("SELECT user, host, db FROM mysql.db WHERE user LIKE '%s';" % like_prefix(a['db_prefix'])).splitlines():
+        n, h, d = l.split('\t')
+        d = d.replace('\\\\', '\\').replace('\\_', '_')
+        if not (n.startswith(a['db_prefix']) and d.startswith(a['db_prefix']) and RE_DBNAME.match(d) and RE_DBNAME.match(n)):
+            continue
+        if on:
+            mysql("REVOKE ALL PRIVILEGES ON `%s`.* FROM '%s'@'%s'; GRANT SELECT, DELETE, DROP, LOCK TABLES, SHOW VIEW ON `%s`.* TO '%s'@'%s';" % (d, n, h, d, n, h))
+        else:
+            mysql("GRANT ALL PRIVILEGES ON `%s`.* TO '%s'@'%s';" % (d, n, h))
+    for l in mysql("SELECT id, user FROM information_schema.processlist;").splitlines():   # open connections keep the old rights
+        pid, n = l.split('\t')
+        if n.startswith(a['db_prefix']):
+            try:
+                mysql('KILL %d;' % int(pid))
+            except Bad:
+                pass
+    r = reg()
+    if on:
+        r['accounts'][u]['db_locked'] = now()
+    else:
+        r['accounts'][u].pop('db_locked', None)
+    save_reg(r)
+    return on
+
+
+def op_box_restart(args, actor):
+    u, a = acct(args)
+    if not a.get('box'):
+        raise Bad('not a container')
+    if a.get('suspended'):
+        raise Bad('account is suspended')
+    units = box_units(u) + [d['unit'] for d in a['domains'] if d.get('unit')]
+    run(['systemctl', 'reset-failed'] + units, check=False)
+    run(['systemctl', 'restart'] + units, timeout=120)
+    time.sleep(1.5)
+    return {x: unit_state(x) for x in units}
+
+
 OPS = {
     'audit.tail': op_audit_tail,
     'sys.health': op_sys_health, 'svc.restart': op_svc_restart,
@@ -3485,7 +4010,7 @@ OPS = {
     'term.ticket': op_term_ticket, 'term.sessions': op_term_sessions, 'acct.set_terminal': op_acct_set_terminal,
     'trash.list': op_trash_list, 'trash.restore': op_trash_restore, 'trash.purge': op_trash_purge,
     'domain.trash': op_domain_trash, 'domain.restore': op_domain_restore, 'domain.purge': op_domain_purge, 'url.list': op_url_list,
-    'url.sub_set': op_url_sub_set,
+    'url.sub_set': op_url_sub_set, 'box.restart': op_box_restart, 'box.db_lock': op_box_db_lock,
 }
 READONLY = {'audit.tail', 'sys.health', 'acct.list', 'acct.get', 'db.list', 'fs.list', 'fs.read', 'cron.get', 'logs.list', 'logs.read',
             'backup.list', 'backup.all', 'mail.list', 'qr.svg', 'f2b.status', 'metrics.sys', 'metrics.net', 'metrics.acct', 'metrics.spark', 'metrics.rows',

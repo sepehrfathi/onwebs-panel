@@ -35,6 +35,12 @@ install -d -m 755 /usr/local/lib/onwebs-panel
 bk /usr/local/lib/onwebs-panel/paneld.py
 install -m 700 -o root -g root "$SRC/helper/paneld.py" /usr/local/lib/onwebs-panel/paneld.py
 python3 -I -m py_compile /usr/local/lib/onwebs-panel/paneld.py
+# v1.7: isolated containers (boxes): sandbox profile, ow-box command, firewall unit
+bk /usr/local/lib/onwebs-panel/box-sandbox.conf /usr/local/sbin/ow-box /etc/systemd/system/onwebs-box-fw.service
+install -m 644 -o root -g root "$SRC/helper/box-sandbox.conf" /usr/local/lib/onwebs-panel/box-sandbox.conf
+install -m 755 -o root -g root "$SRC/helper/ow-box" /usr/local/sbin/ow-box
+install -m 644 "$SRC/install/onwebs-box-fw.service" /etc/systemd/system/
+install -d -m 755 /etc/onwebs-box
 
 # 3. config
 if [ ! -f /etc/onwebs-panel/panel.json ]; then

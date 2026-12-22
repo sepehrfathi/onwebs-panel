@@ -6,6 +6,16 @@
   <div class="stat"><div class="stat-label">پیشوند دیتابیس</div><div class="stat-value ltr"><?= h($a['db_prefix']) ?></div></div>
   <div class="stat"><div class="stat-label">ورودهای مشتری</div><div class="stat-value"><?= fa(count($logins)) ?></div></div>
 </div>
+<?php if (!empty($a['box'])): $bs = $a['box_state']; ?>
+<div class="card">
+  <div class="row between"><h2>کانتینر جدا</h2>
+    <?php if (empty($a['suspended'])): ?><form method="post" action="<?= h($mg) ?>"><?= csrf_field() ?><input type="hidden" name="do" value="box_restart"><button class="btn small" data-confirm="کانتینر دوباره راه‌اندازی شود؟ (چند ثانیه قطعی، فقط همین مشتری)" data-busy="در حال راه‌اندازی…">ری‌استارت کانتینر</button></form><?php endif; ?></div>
+  <?php if ($bs['db_locked']): ?><div class="alert error">فضای این کانتینر پر است؛ دیتابیس‌هایش تا خالی شدن جا فقط خواندنی و پاک‌کردنی‌اند.</div><?php endif; ?>
+  <p><?php foreach ($bs['units'] as $un => $st): ?><span class="badge <?= $st === 'active' ? 'good' : 'bad' ?>"><?= str_ends_with($un, '-web') ? 'وب‌سرور' : 'PHP ' . h(fa(substr($un, -3))) ?></span> <?php endforeach; ?>
+    <span class="muted small">فایل‌ها <?= size_fa($a['disk_files']) ?> · دیتابیس <?= size_fa($bs['db_used']) ?></span></p>
+  <p class="muted small">ورود به داخل کانتینر روی سرور: <code class="ltr copy">sudo ow-box shell <?= h($acct) ?></code></p>
+</div>
+<?php endif; ?>
 <?php require __DIR__ . '/_domains.php'; ?>
 <div class="grid2">
   <div class="card">

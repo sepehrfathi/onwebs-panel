@@ -1,0 +1,13 @@
+[Unit]
+Description=OnWebs containers: what they may reach on this server (nftables table inet onwebs_box)
+After=network-pre.target
+ConditionPathExists=/etc/onwebs-box/firewall.nft
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/onwebs-box/firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/onwebs-box/firewall.nft
+
+[Install]
+WantedBy=multi-user.target

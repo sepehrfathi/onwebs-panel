@@ -144,6 +144,10 @@ def take_ticket(t, ip):
     return d
 
 
+def is_box(user):
+    return bool(json.load(open(REG))['accounts'].get(user, {}).get('box'))
+
+
 def spawn(user, sid, cols, rows):
     pw = pwd.getpwnam(user)
     mfd, sfd = os.openpty()
@@ -155,6 +159,9 @@ def spawn(user, sid, cols, rows):
            '-p', 'KillSignal=SIGHUP', '-p', 'TimeoutStopSec=5', '--',   # interactive bash ignores SIGTERM: hang up, then SIGKILL after 5s
            'setpriv', '--reuid', str(pw.pw_uid), '--regid', str(pw.pw_gid), '--init-groups', '--no-new-privs', '--',
            'env', '-i'] + env + ['/bin/bash', '--login']
+
+    if is_box(user):   # isolated container: the shell runs inside its sandbox, not merely as its user
+        cmd = ['/usr/local/sbin/ow-box', 'shell', user, '--unit', 'onwebs-term-' + sid]
 
     def child():
         os.setsid()
@@ -246,7 +253,8 @@ def session(conn):
         pass
     finally:
         if p is not None:
-            subprocess.run(['systemctl', 'kill', '--signal=SIGKILL', 'onwebs-term-%s.scope' % sid], capture_output=True, timeout=20)
+            for kind in ('scope', 'service'):
+                subprocess.run(['systemctl', 'kill', '--signal=SIGKILL', 'onwebs-term-%s.%s' % (sid, kind)], capture_output=True, timeout=20)
             try:
                 p.kill()
             except OSError:

@@ -2,7 +2,7 @@
 // OnWebs Panel — core: config, storage, sessions, CSRF, auth, TOTP, root-helper client, formatting.
 declare(strict_types=1);
 
-const PANEL_VERSION = '1.5.0';
+const PANEL_VERSION = '1.7.0';
 const PANEL_STATE = '/var/lib/onwebs-panel';
 const PANEL_DB = PANEL_STATE . '/panel.db';
 const PANEL_XFER = PANEL_STATE . '/xfer';
@@ -297,6 +297,9 @@ function tr_error(string $e): string {
         'unsupported archive (zip, tar, tar.gz)' => 'فقط zip، tar و tar.gz پشتیبانی می‌شود.',
     ];
     $map += [
+        'a container needs a plan' => 'کانتینر بدون پکیج ممکن نیست (سقف رم و CPU از پکیج می‌آید)؛ یک پکیج انتخاب کنید.',
+        'container is full: free some space first' => 'فضای کانتینر پر است؛ اول کمی فضا خالی کنید (فایل‌ها یا دیتابیس).',
+        'container did not start' => 'کانتینر بالا نیامد؛ لاگ سرویس‌ها را ببینید.',
         'plan in use' => 'این پکیج روی اکانت‌هایی فعال است؛ اول پکیج آن‌ها را عوض کنید.',
         'unknown plan' => 'پکیج پیدا نشد.',
         'not a Node app' => 'این دامنه اپ Node نیست.',

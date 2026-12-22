@@ -40,6 +40,10 @@ Owner panel on one hostname, client panel on another; every privileged action go
 
 **v1.1 (English):** usage charts and capacity forecast; per-domain visit analytics from nginx logs; hosting plans enforced with systemd slices; URL Manager; two-step delete with Trash; Node.js apps as hardened systemd units; cache management; web terminal (xterm.js; owner-only by default, opened per account for a client by the owner; runs as the account user behind a fresh TOTP code, one-time ticket, idle timeout, recorded).
 
+**v1.7 (English):** isolated containers for reselling: tick "container" when creating an account and its Apache, PHP master, Node apps, cron jobs and shells all run as its own user in one systemd slice (hard RAM/CPU/process caps) inside a sandbox (`helper/box-sandbox.conf`: private /tmp, /dev, IPC and user namespace, read-only system, no other home folder or process visible). One space cap covers files + databases; an nftables rule set limits what a container may reach on the server and blocks outgoing port 25. nginx, MariaDB and the kernel stay shared; this is not a VM. Command line: `sudo ow-box` (shell, run, put, domain, node, db, import, ssl, logs). Isolation test: `tests/box.py`.
+
+**Security fix in v1.7 — please upgrade:** SQL import ran the `mariadb` client as root, so a panel client could run shell commands as root with `\!` in an uploaded SQL file. The client now runs with `--sandbox` as the account's own user (needs a MariaDB client with `--sandbox`, e.g. 10.11.8+). Site logs in an account's home are now read as that account's user.
+
 **v1.6 (English):** a Node app restarts when `<app dir>/tmp/restart.txt` is touched (debounced, one restart per burst; stopped or suspended apps are not started); system accounts can live outside `/home` (`"system": true` with an absolute `"home"` in accounts.json, e.g. `/srv/<user>`), and disk and file views use that folder.
 
 ### نسخه‌ی ۱.۲ / Version 1.2
