@@ -1327,7 +1327,10 @@ def op_db_import(args, actor):
     fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW)
     # The SQL file is untrusted: the client's "\\!" would run a shell command. --sandbox refuses it, and the client runs as the
     # account's own user (not root) in case it ever got through.
-    pw = pwd.getpwnam(u)
+    try:
+        pw = pwd.getpwnam(u)
+    except KeyError:   # a system account may have no Linux user of its own
+        pw = pwd.getpwnam('nobody')
     drop = ['setpriv', '--reuid', str(pw.pw_uid), '--regid', str(pw.pw_gid), '--clear-groups', '--no-new-privs', '--']
     tmpu = 'imp_' + secrets.token_hex(6)
     tmpp = secrets.token_urlsafe(24).replace('-', 'a').replace('_', 'b')
@@ -1338,12 +1341,14 @@ def op_db_import(args, actor):
         cfd = os.open(cnf, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         os.write(cfd, ('[client]\nuser=%s\npassword=%s\n' % (tmpu, tmpp)).encode()); os.fchown(cfd, pw.pw_uid, pw.pw_gid); os.close(cfd)
         with os.fdopen(fd, 'rb') as f:
-            head = f.read(2); f.seek(0)
+            head = os.pread(f.fileno(), 2, 0)   # not f.read(): it buffers, and the client would miss the first 8 KB
             cli = drop + ['mariadb', '--defaults-file=' + cnf, '--sandbox', '--default-character-set=utf8mb4', d]
             if head == b'\x1f\x8b':
                 gz = subprocess.Popen(['gzip', '-dc'], stdin=f, stdout=subprocess.PIPE)
                 p = subprocess.run(cli, stdin=gz.stdout, capture_output=True, timeout=3600)
                 gz.wait()
+                if gz.returncode and p.returncode == 0:
+                    raise Bad('import failed: broken .gz file')
             else:
                 p = subprocess.run(cli, stdin=f, capture_output=True, timeout=3600)
         if p.returncode != 0:

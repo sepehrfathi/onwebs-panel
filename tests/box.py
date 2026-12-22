@@ -109,6 +109,17 @@ $o["dns"]=gethostbyname("example.com"); $s=@fsockopen("gmail-smtp-in.l.google.co
     check('box db user sees only its own db', rc == 0 and set(out.split()) <= {'information_schema', a + '_shop', '7'}, out)
     open('/tmp/zz.sql', 'w').write('CREATE TABLE imp(a int);\nINSERT INTO imp VALUES(5);\n')
     rc, out = ow('import', a, a + '_shop', '/tmp/zz.sql'); check('sql import', rc == 0, out)
+    # the data must really arrive: from the first byte, for small, large and .gz files
+    import gzip
+    big = 'CREATE TABLE big(i int, s char(200));\n' + ''.join("INSERT INTO big VALUES(%d,'%s');\n" % (i, 'x' * 200) for i in range(500))
+    for f, data, tab, want in (('/tmp/zz1.sql', b'CREATE TABLE sm(i int);\nINSERT INTO sm VALUES(7);\n', 'sm', '1\t7'),
+                               ('/tmp/zz2.sql', big.encode(), 'big', '500\t0'),
+                               ('/tmp/zz3.sql.gz', gzip.compress(big.replace('big', 'bigz').encode()), 'bigz', '500\t0')):
+        open(f, 'wb').write(data); rc, out = ow('import', a, a + '_shop', f); os.unlink(f)
+        got = subprocess.run(['mariadb', '-N', '-e', 'SELECT COUNT(*), MIN(i) FROM `%s_shop`.%s' % (a, tab)], capture_output=True, text=True).stdout.strip()
+        check('sql import keeps every row: ' + tab, rc == 0 and got == want, (rc, out, got))
+    open('/tmp/zz4.sql.gz', 'wb').write(gzip.compress(big.replace('big', 'cut').encode())[:-4]); rc, out = ow('import', a, a + '_shop', '/tmp/zz4.sql.gz'); os.unlink('/tmp/zz4.sql.gz')
+    check('broken .gz is reported', rc != 0 and 'broken .gz' in out, out)
     if os.path.exists('/tmp/zzpwn'):
         os.unlink('/tmp/zzpwn')
     open('/tmp/zz.sql', 'w').write('SELECT 1;\n\\! id > /tmp/zzpwn\n')
