@@ -52,7 +52,7 @@ $downN = count(array_filter($health['units'], fn($x) => $x['state'] !== 'active'
         <td class="disk-cell"><?php if ($a['disk_total']): ?><?= size_fa($a['disk_used']) ?> / <?= size_fa($a['disk_total']) ?>
             <meter min="0" max="100" low="70" high="90" optimum="10" value="<?= pct($a['disk_used'], $a['disk_total']) ?>"></meter>
           <?php else: ?><?= size_fa($a['disk_used']) ?> <span class="muted small">(بدون سقف)</span><?php endif; ?></td>
-        <td><?= !empty($a['suspended']) ? '<span class="badge bad">تعلیق</span>' : '<span class="badge good">فعال</span>' ?><?= !empty($a['system']) ? ' <span class="badge">سیستمی</span>' : '' ?></td>
+        <td><?= !empty($a['suspended']) ? '<span class="badge bad">تعلیق</span>' : '<span class="badge good">فعال</span>' ?><?= !empty($a['system']) ? ' <span class="badge">سیستمی</span>' : '' ?><?php if (!empty($a['box'])): ?> <span class="badge">کانتینر</span><?php if (!empty($a['box_state']['db_locked'])): ?> <span class="badge bad">فضا پر</span><?php endif; endif; ?></td>
         <td><a class="btn small" href="/account/<?= h($u) ?>">مدیریت</a></td>
       </tr>
     <?php endforeach; ?>

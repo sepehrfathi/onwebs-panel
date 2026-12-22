@@ -23,6 +23,7 @@ function owner_create_account(): never {
         'quota_gb' => (int)fa_to_en(post('quota_gb', '5')),
         'php' => post('php', '8.3'),
         'plan' => post('plan'),
+        'box' => post('box') === '1',
     ];
     helper('acct.create', $args); unset($_SESSION['acct_nav']);
     activity('ساخت اکانت ' . $args['user'] . ' برای ' . $args['domain'], $args['user']);
@@ -75,6 +76,11 @@ function owner_account_post(string $acct): never {
             $p = helper('acct.set_plan', ['user' => $acct, 'plan' => post('plan')]);
             activity('تغییر پکیج به ' . (post('plan') ?: 'بدون پکیج'), $acct);
             flash('ok', $p ? 'پکیج «' . $p['name'] . '» اعمال شد (دیسک، رم، CPU و سقف‌ها).' : 'پکیج برداشته شد؛ اکانت محدودیت پکیجی ندارد.');
+            break;
+        case 'box_restart':
+            helper('box.restart', ['user' => $acct]);
+            activity('ری‌استارت کانتینر', $acct);
+            flash('ok', 'کانتینر دوباره راه‌اندازی شد.');
             break;
         case 'label':
             helper('acct.label', ['user' => $acct, 'label' => post('label')]);
